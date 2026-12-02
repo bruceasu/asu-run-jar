@@ -49,6 +49,11 @@ func ReadScriptDirectives(source string) (ScriptDirectives, error) {
 		if !ok {
 			continue
 		}
+		switch name {
+		case "SOURCES", "FILES", "COMPILE_OPTIONS", "RUNTIME_OPTIONS", "JDK":
+		default:
+			continue
+		}
 		tokens, err := splitDependencyTokens(value)
 		if err != nil {
 			return ScriptDirectives{}, fmt.Errorf("%s:%d: %w", source, lineNo, err)
@@ -99,12 +104,9 @@ func directiveLine(line string) (name, value string, ok bool) {
 		return "", "", false
 	}
 	line = strings.TrimPrefix(line, "//")
-	name, value, _ = strings.Cut(line, " ")
-	if value == "" {
-		name, value, _ = strings.Cut(line, "\t")
-	}
-	if name == line {
-		value = ""
+	name = line
+	if i := strings.IndexAny(line, " \t"); i >= 0 {
+		name, value = line[:i], line[i+1:]
 	}
 	return strings.ToUpper(strings.TrimSpace(name)), strings.TrimSpace(value), true
 }

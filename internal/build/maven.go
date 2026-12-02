@@ -139,7 +139,7 @@ func FindMavenCommand() string {
 	// 优先使用 Maven Wrapper
 	if runtime.GOOS == "windows" {
 		if _, err := os.Stat("mvnw.cmd"); err == nil {
-			return "mvnw.cmd"
+			return ".\\mvnw.cmd"
 		}
 	} else {
 		if _, err := os.Stat("mvnw"); err == nil {
@@ -308,69 +308,10 @@ func BuildMavenJar(jarPath, mainClass string, expLib bool) error {
 		})
 	}
 
-	// 创建 manifest
-	manifest, err := os.CreateTemp("", "MANIFEST-*.mf")
-	if err != nil {
-		return fmt.Errorf("create manifest: %w", err)
-	}
-	defer os.Remove(manifest.Name())
-
-	if err := WriteManifest(manifest.Name(), mainClass, deps, false); err != nil {
+	if err := BuildJar(jarPath, classesDir, mainClass, false, deps); err != nil {
 		return err
 	}
-	manifest.Close()
-
-	// 创建 JAR
-	cmd := exec.Command("jar", "cfm", jarPath, manifest.Name(), "-C", classesDir, ".")
-	outb, errb, err := Run(cmd)
-	if err != nil {
-		return fmt.Errorf("jar creation failed: %v\n%s\n%s", err, outb, errb)
-	}
-
-	// 写 META-INF/dependencies.lib（如果有依赖）
-	if len(deps) > 0 {
-		tmpDir := filepath.Join(os.TempDir(), "deps-"+filepath.Base(jarPath))
-		metaInf := filepath.Join(tmpDir, "META-INF")
-		os.MkdirAll(metaInf, 0755)
-		depFile := filepath.Join(metaInf, "dependencies.lib")
-
-		f, err := os.Create(depFile)
-		if err == nil {
-			for _, d := range deps {
-				fmt.Fprintln(f, "lib/"+filepath.Base(d))
-			}
-			f.Close()
-
-			cmd = exec.Command("jar", "uf", jarPath, "-C", tmpDir, "META-INF/dependencies.lib")
-			Run(cmd)
-		}
-
-		os.RemoveAll(tmpDir)
-	}
-
-	// 如果有依赖，复制到输出目录的 lib/（即使不是 expLib 模式，也需要复制以便 Class-Path 能找到）
-	outLibDir := filepath.Join(filepath.Dir(jarPath), "lib")
-	if err := os.RemoveAll(outLibDir); err != nil {
-		return fmt.Errorf("clean output dependencies: %w", err)
-	}
-	if len(deps) > 0 {
-		if err := os.MkdirAll(outLibDir, 0755); err != nil {
-			return fmt.Errorf("create output dependency directory: %w", err)
-		}
-
-		for _, dep := range deps {
-			destFile := filepath.Join(outLibDir, filepath.Base(dep))
-			data, err := os.ReadFile(dep)
-			if err == nil {
-				os.WriteFile(destFile, data, 0644)
-			}
-		}
-		if expLib {
-			Ok("[MAVEN] Copied %d dependencies to %s", len(deps), outLibDir)
-		}
-	}
-
-	return nil
+	return CopyExplib(filepath.Dir(jarPath), deps)
 }
 
 // BuildMavenFatJar 构建 Maven Fat JAR

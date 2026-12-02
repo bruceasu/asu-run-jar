@@ -185,6 +185,10 @@ func RunJShell(source string, args []string, dryRun bool, jdkSelector string) er
 	if err := makeJShellBootstrap(bootstrap, args); err != nil {
 		return fmt.Errorf("prepare JShell arguments: %w", err)
 	}
+	exitScript := filepath.Join(tempRoot, "exit.jsh")
+	if err := os.WriteFile(exitScript, []byte("/exit\n"), 0o600); err != nil {
+		return fmt.Errorf("prepare JShell exit: %w", err)
+	}
 	classpath := append([]string(nil), dependencies...)
 	classpath = append([]string{classesDir}, classpath...)
 	commandArgs := []string{"-s"}
@@ -197,7 +201,7 @@ func RunJShell(source string, args []string, dryRun bool, jdkSelector string) er
 	if len(classpath) > 0 {
 		commandArgs = append(commandArgs, "--class-path", strings.Join(classpath, string(filepath.ListSeparator)))
 	}
-	commandArgs = append(commandArgs, "--startup", bootstrap, absSource)
+	commandArgs = append(commandArgs, "--startup", "DEFAULT", "--startup", bootstrap, absSource, exitScript)
 	return runCommand(jshell, commandArgs, workingDir, dryRun)
 }
 

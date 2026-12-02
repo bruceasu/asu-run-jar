@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -41,24 +43,15 @@ var pkgRe = regexp.MustCompile(`(?m)^\s*package\s+([a-zA-Z0-9_\.]+)\s*;`)
 
 // InferMainFromSingle 从单个 Java 文件推断主类名
 func InferMainFromSingle(srcRoot, onlyFile string) (string, error) {
-	// 尝试解析 package
-	if b, err := os.ReadFile(onlyFile); err == nil {
-		if m := pkgRe.FindSubmatch(b); len(m) == 2 {
-			pkg := string(m[1])
-			clz := strings.TrimSuffix(filepath.Base(onlyFile), ".java")
-			return pkg + "." + clz, nil
-		}
-	}
-	// 按路径推断
-	srcAbs, err := filepath.Abs(srcRoot)
+	b, err := os.ReadFile(onlyFile)
 	if err != nil {
 		return "", err
 	}
-	rel := MustRel(srcAbs, onlyFile)
-	noExt := strings.TrimSuffix(rel, ".java")
-	fqcn := ToSlash(noExt)
-	fqcn = strings.ReplaceAll(fqcn, "/", ".")
-	return fqcn, nil
+	class := strings.TrimSuffix(filepath.Base(onlyFile), filepath.Ext(onlyFile))
+	if m := pkgRe.FindSubmatch(b); len(m) == 2 {
+		return string(m[1]) + "." + class, nil
+	}
+	return class, nil
 }
 
 func findJavaSourceForClass(javaFiles []string, className string) string {
@@ -103,7 +96,12 @@ func JavacCompileWithCompiler(compiler string, javaFiles []string, out string, d
 	defer os.Remove(argsFile.Name())
 
 	for _, f := range javaFiles {
-		fmt.Fprintln(argsFile, f)
+		// javac parses argument files itself, including quotes and backslashes.
+		quoted := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(f)
+		if _, err := fmt.Fprintf(argsFile, "\"%s\"\n", quoted); err != nil {
+			argsFile.Close()
+			return fmt.Errorf("write javac arguments: %w", err)
+		}
 	}
 	if err := argsFile.Close(); err != nil {
 		return err
@@ -189,7 +187,9 @@ func BuildJavaProject(
 	}
 
 	classesDir := filepath.Join(filepath.Dir(srcDir), "classes")
-	os.MkdirAll(classesDir, 0755)
+	if err := os.MkdirAll(classesDir, 0755); err != nil {
+		return "", "", fmt.Errorf("create classes directory: %w", err)
+	}
 
 	// 编译
 	if err := JavacCompileWithOptions(javaFiles, classesDir, deps, compileOptions); err != nil {
@@ -218,7 +218,9 @@ func BuildJavaProject(
 
 	// 导出依赖
 	if expLib {
-		CopyExplib(outDir, deps)
+		if err := CopyExplib(outDir, deps); err != nil {
+			return "", "", err
+		}
 	}
 
 	return jarPath, mainClass, nil
@@ -333,6 +335,9 @@ func BuildJar(jarPath, classesDir, mainClass string, staticMode bool, deps []str
 		return fmt.Errorf("create manifest: %w", err)
 	}
 	defer os.Remove(manifest.Name())
+	if err := manifest.Close(); err != nil {
+		return err
+	}
 
 	if err := WriteManifest(manifest.Name(), mainClass, deps, staticMode); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
@@ -353,21 +358,28 @@ func BuildJar(jarPath, classesDir, mainClass string, staticMode bool, deps []str
 	}
 	// 写 META-INF/dependencies.lib
 	if len(deps) > 0 {
-		tmpDir := filepath.Join(os.TempDir(), "deps-"+filepath.Base(jarPath))
-		metaInf := filepath.Join(tmpDir, "META-INF")
-		os.MkdirAll(metaInf, 0755)
-		depFile := filepath.Join(metaInf, "dependencies.lib")
-
-		f, _ := os.Create(depFile)
-		for _, d := range deps {
-			fmt.Fprintln(f, "lib/"+filepath.Base(d))
+		tmpDir, err := os.MkdirTemp("", "ajava-jar-deps-")
+		if err != nil {
+			return err
 		}
-		f.Close()
+		defer os.RemoveAll(tmpDir)
+		metaInf := filepath.Join(tmpDir, "META-INF")
+		if err := os.MkdirAll(metaInf, 0755); err != nil {
+			return err
+		}
+		depFile := filepath.Join(metaInf, "dependencies.lib")
+		var contents strings.Builder
+		for _, d := range deps {
+			fmt.Fprintln(&contents, "lib/"+filepath.Base(d))
+		}
+		if err := os.WriteFile(depFile, []byte(contents.String()), 0o644); err != nil {
+			return err
+		}
 
 		cmd = exec.Command("jar", "uf", jarPath, "-C", tmpDir, "META-INF/dependencies.lib")
-		Run(cmd)
-
-		os.RemoveAll(tmpDir)
+		if outb, errb, err := Run(cmd); err != nil {
+			return fmt.Errorf("write JAR dependency list: %w\n%s\n%s", err, outb, errb)
+		}
 	}
 	return nil
 }
@@ -380,18 +392,17 @@ func WriteManifest(path, mainClass string, deps []string, staticMode bool) error
 	fmt.Fprintf(&buf, "Manifest-Version: 1.0\r\n")
 	fmt.Fprintf(&buf, "Main-Class: %s\r\n", mainClass)
 	if !staticMode && len(deps) > 0 {
-		cpLine := "Class-Path:"
+		var entries []string
 		for _, d := range deps {
-			part := "lib/" + filepath.Base(d)
-			// 检查加上空格和part后是否超长
-			if len(cpLine)+len(" ")+len(part) > 72 {
-				buf.WriteString(cpLine + "\r\n")
-				cpLine = " " + part // 换行后空格开头
-			} else {
-				cpLine = cpLine + " " + part
-			}
+			entry := (&url.URL{Path: "lib/" + filepath.Base(d)}).String()
+			entries = append(entries, entry)
 		}
-		buf.WriteString(cpLine + "\r\n")
+		line := "Class-Path: " + strings.Join(entries, " ")
+		for len(line) > 70 {
+			buf.WriteString(line[:70] + "\r\n")
+			line = " " + line[70:]
+		}
+		buf.WriteString(line + "\r\n")
 	}
 
 	buf.WriteString("\r\n") // manifest 结束必须有空行
@@ -401,164 +412,174 @@ func WriteManifest(path, mainClass string, deps []string, staticMode bool) error
 
 // BuildFatJar 构建 Fat JAR（包含所有依赖）
 func BuildFatJar(jarPath, classesDir, manifest string, deps []string) error {
-	tmpJar := jarPath + ".tmp"
-	exec.Command("jar", "cfm", tmpJar, manifest, "-C", classesDir, ".").Run()
-
-	out, _ := os.Create(jarPath)
-	zw := zip.NewWriter(out)
-
-	// 先写主 JAR（保留所有内容）
-	AddJarKeepManifest(tmpJar, zw, nil)
-
-	// 收集所有 services 文件的内容
-	services := make(map[string][]string)
-
-	// 再写依赖 JAR
-	for _, d := range deps {
-		AddJarSkipManifest(d, zw, services)
+	workspace, err := os.MkdirTemp("", "ajava-fat-jar-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(workspace)
+	mainJar := filepath.Join(workspace, "main.jar")
+	if out, stderr, err := Run(exec.Command("jar", "cfm", mainJar, manifest, "-C", classesDir, ".")); err != nil {
+		return fmt.Errorf("create application JAR: %w\n%s\n%s", err, out, stderr)
 	}
 
-	// 合并写 META-INF/services/*
-	for name, lines := range services {
+	// Assemble beside the destination so a failed merge preserves any old JAR.
+	out, err := os.CreateTemp(filepath.Dir(jarPath), ".ajava-fat-*.jar")
+	if err != nil {
+		return fmt.Errorf("create fat JAR: %w", err)
+	}
+	defer os.Remove(out.Name())
+	defer out.Close()
+	zw := zip.NewWriter(out)
+	defer zw.Close()
+	services := make(map[string][]string)
+	seen := make(map[string]bool)
+	if err := mergeJar(mainJar, zw, services, seen, true); err != nil {
+		return err
+	}
+	for _, dependency := range deps {
+		if err := mergeJar(dependency, zw, services, seen, false); err != nil {
+			return fmt.Errorf("merge dependency %s: %w", dependency, err)
+		}
+	}
+	names := make([]string, 0, len(services))
+	for name := range services {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		w, err := zw.Create(name)
 		if err != nil {
-			continue
+			return err
 		}
-		for _, l := range lines {
-			fmt.Fprintln(w, l)
+		providers := make(map[string]bool)
+		for _, provider := range services[name] {
+			if providers[provider] {
+				continue
+			}
+			providers[provider] = true
+			if _, err := fmt.Fprintln(w, provider); err != nil {
+				return err
+			}
 		}
 	}
-
-	zw.Close()
-	out.Close()
-	os.Remove(tmpJar)
-
-	// 写 META-INF/dependencies-static.lib
-	buf := new(bytes.Buffer)
-	for _, d := range deps {
-		fmt.Fprintln(buf, "lib/"+filepath.Base(d))
+	w, err := zw.Create("META-INF/dependencies-static.lib")
+	if err != nil {
+		return err
 	}
-	AddFileToJar(jarPath, "META-INF/dependencies-static.lib", buf.Bytes())
-
+	for _, dependency := range deps {
+		if _, err := fmt.Fprintln(w, "lib/"+filepath.Base(dependency)); err != nil {
+			return err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return fmt.Errorf("finish fat JAR: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(out.Name(), jarPath); err != nil {
+		return fmt.Errorf("publish fat JAR: %w", err)
+	}
 	return nil
 }
 
-// AddJarKeepManifest 主 JAR：保留所有文件（包括 MANIFEST.MF）
-func AddJarKeepManifest(path string, zw *zip.Writer, services map[string][]string) {
-	r, _ := zip.OpenReader(path)
-	defer r.Close()
-	for _, f := range r.File {
-		if f.FileInfo().IsDir() {
+// mergeJar keeps the application's entries first and merges service providers.
+// Dependency signatures and indexes are invalid after repackaging.
+func mergeJar(path string, zw *zip.Writer, services map[string][]string, seen map[string]bool, keepManifest bool) error {
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+	for _, file := range archive.File {
+		if file.FileInfo().IsDir() {
 			continue
 		}
-		name := f.Name
-		// 如果是 services 文件，收集内容
-		if services != nil && strings.HasPrefix(strings.ToLower(name), "meta-inf/services/") {
-			fmt.Printf("[INFO] merging service file: %s from %s\n", name, filepath.Base(path))
-			rc, _ := f.Open()
-			scanner := bufio.NewScanner(rc)
-			for scanner.Scan() {
-				line := strings.TrimSpace(scanner.Text())
-				if line != "" && !strings.HasPrefix(line, "#") {
-					services[name] = append(services[name], line)
+		name := file.Name
+		lower := strings.ToLower(name)
+		if lower == "meta-inf/dependencies-static.lib" {
+			continue
+		}
+		if !keepManifest {
+			if lower == "meta-inf/manifest.mf" || lower == "meta-inf/index.list" {
+				continue
+			}
+			if strings.HasPrefix(lower, "meta-inf/") && !strings.Contains(strings.TrimPrefix(lower, "meta-inf/"), "/") {
+				ext := strings.ToLower(filepath.Ext(name))
+				if ext == ".sf" || ext == ".rsa" || ext == ".dsa" || ext == ".ec" || strings.HasPrefix(lower, "meta-inf/sig-") {
+					continue
 				}
 			}
-			rc.Close()
+		}
+		isService := strings.HasPrefix(lower, "meta-inf/services/")
+		if !isService && seen[name] {
 			continue
 		}
-
-		// 直接写入
-		w, err := zw.Create(name)
+		rc, err := file.Open()
 		if err != nil {
-			continue
+			return fmt.Errorf("open %s: %w", name, err)
 		}
-		rc, _ := f.Open()
-		io.Copy(w, rc)
-		rc.Close()
-	}
-}
-
-// AddJarSkipManifest 依赖 JAR：跳过 MANIFEST.MF，合并 services 文件
-func AddJarSkipManifest(path string, zw *zip.Writer, services map[string][]string) {
-	r, _ := zip.OpenReader(path)
-	defer r.Close()
-	for _, f := range r.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		name := f.Name
-		lname := strings.ToLower(name)
-
-		// 跳过依赖的 MANIFEST.MF
-		if lname == "meta-inf/manifest.mf" {
-			continue
-		}
-
-		// 合并 META-INF/services/*
-		if strings.HasPrefix(lname, "meta-inf/services/") {
-			fmt.Printf("[INFO] merging service file: %s from %s\n", name, filepath.Base(path))
-			rc, _ := f.Open()
+		if isService {
 			scanner := bufio.NewScanner(rc)
 			for scanner.Scan() {
-				line := strings.TrimSpace(scanner.Text())
-				if line != "" && !strings.HasPrefix(line, "#") {
-					services[name] = append(services[name], line)
+				provider, _, _ := strings.Cut(scanner.Text(), "#")
+				provider = strings.TrimSpace(provider)
+				if provider != "" {
+					services[name] = append(services[name], provider)
 				}
 			}
-			rc.Close()
-			continue
+			err = scanner.Err()
+		} else {
+			var w io.Writer
+			w, err = zw.Create(name)
+			if err == nil {
+				_, err = io.Copy(w, rc)
+			}
+			seen[name] = true
 		}
-
-		// 其他文件 → 覆盖写
-		w, err := zw.Create(name)
+		closeErr := rc.Close()
 		if err != nil {
-			continue
+			return fmt.Errorf("copy %s: %w", name, err)
 		}
-		rc, _ := f.Open()
-		io.Copy(w, rc)
-		rc.Close()
+		if closeErr != nil {
+			return closeErr
+		}
 	}
+	return nil
 }
 
-// AddFileToJar 向 JAR 文件添加文件
-func AddFileToJar(jarPath, name string, content []byte) {
-	tmp := jarPath + ".tmp2"
-	os.Rename(jarPath, tmp)
-	out, _ := os.Create(jarPath)
-	zw := zip.NewWriter(out)
-
-	r, _ := zip.OpenReader(tmp)
-	for _, f := range r.File {
-		rc, _ := f.Open()
-		w, _ := zw.Create(f.Name)
-		io.Copy(w, rc)
-		rc.Close()
-	}
-	r.Close()
-
-	w, _ := zw.Create(name)
-	w.Write(content)
-	zw.Close()
-	out.Close()
-	os.Remove(tmp)
-}
-
-// CopyExplib 会把依赖复制到输出 JAR 同目录下的 lib/ 目录
-func CopyExplib(outDir string, deps []string) {
+// CopyExplib copies dependencies beside the output JAR and reports failures.
+func CopyExplib(outDir string, deps []string) error {
 	libDir := filepath.Join(outDir, "lib")
-	os.MkdirAll(libDir, 0755)
-
-	for _, d := range deps {
-		target := filepath.Join(libDir, filepath.Base(d))
-		data, err := os.ReadFile(d)
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		return fmt.Errorf("create dependency directory: %w", err)
+	}
+	written := make(map[string][]byte)
+	for _, dependency := range deps {
+		data, err := os.ReadFile(dependency)
 		if err != nil {
-			fmt.Printf("[WARN] failed to read dependency %s: %v\n", d, err)
+			return fmt.Errorf("read dependency %s: %w", dependency, err)
+		}
+		name := filepath.Base(dependency)
+		key := name
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if previous, ok := written[key]; ok {
+			if !bytes.Equal(previous, data) {
+				return fmt.Errorf("dependencies with different contents share output name %q", name)
+			}
 			continue
 		}
-		err = os.WriteFile(target, data, 0644)
-		if err != nil {
-			fmt.Printf("[WARN] failed to write dependency %s: %v\n", target, err)
+		written[key] = data
+		target := filepath.Join(libDir, name)
+		if SamePath(dependency, target) {
+			continue
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			return fmt.Errorf("write dependency %s: %w", target, err)
 		}
 	}
-	Ok("Exported %d dependencies to %s", len(deps), libDir)
+	Ok("Exported %d dependencies to %s", len(written), libDir)
+	return nil
 }

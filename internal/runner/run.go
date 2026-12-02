@@ -3,6 +3,7 @@ package runner
 import (
 	"archive/zip"
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -180,13 +181,26 @@ func readMainClass(file *zip.File) (string, error) {
 	}
 	defer rc.Close()
 	scanner := bufio.NewScanner(rc)
+	var mainClass string
+	readingMain := false
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(strings.ToLower(line), "main-class:") {
-			return strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), nil
+		if line == "" {
+			break // Only the main manifest section defines the entry point.
+		}
+		if strings.HasPrefix(line, " ") {
+			if readingMain {
+				mainClass += line[1:]
+			}
+			continue
+		}
+		key, value, _ := strings.Cut(line, ":")
+		readingMain = strings.EqualFold(key, "Main-Class")
+		if readingMain {
+			mainClass = strings.TrimSpace(value)
 		}
 	}
-	return "", scanner.Err()
+	return mainClass, scanner.Err()
 }
 
 func readDependencyList(file *zip.File, jarDir string) ([]string, error) {
@@ -251,7 +265,7 @@ func resolveJDKHome(selector string) (string, error) {
 		if !info.IsDir() {
 			base := strings.ToLower(filepath.Base(selector))
 			if base == "java" || base == "java.exe" || base == "javac" || base == "javac.exe" || base == "jshell" || base == "jshell.exe" {
-				return filepath.Dir(filepath.Dir(selector)), nil
+				return filepath.Abs(filepath.Dir(filepath.Dir(selector)))
 			}
 			return "", fmt.Errorf("--jdk expects a JDK home or bin directory, got file %q", selector)
 		}
@@ -378,7 +392,12 @@ func makeJShellBootstrap(path string, args []string) error {
 		if i > 0 {
 			source.WriteString(", ")
 		}
-		source.WriteString(strconv.Quote(arg))
+		// JSON string escaping is also valid Java; Go's \x and \U escapes are not.
+		quoted, err := json.Marshal(arg)
+		if err != nil {
+			return err
+		}
+		source.Write(quoted)
 	}
 	source.WriteString("};\n")
 	return os.WriteFile(path, []byte(source.String()), 0o600)
