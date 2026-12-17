@@ -72,6 +72,8 @@ Quote paths containing spaces, including paths in directives:
 
 Directive names and values may be separated by spaces or tabs. Ordinary comments
 are ignored. Local directive paths are relative to the declaring source file.
+For `//SOURCES` and local `//DEPS`, `JAVA_SRC_PATH` supplies additional search
+directories; `<path>` searches only those directories. See [running scripts](docs/running.md).
 For `run`, declare resources and compiler/runtime options in the entry file;
 `//SOURCES` and `//DEPS` are followed through included sources.
 

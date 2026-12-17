@@ -82,6 +82,21 @@ resolved using Maven or the project's Maven Wrapper from the entry script's
 directory. `//FILES`, `//JDK`, `//COMPILE_OPTIONS`, and `//RUNTIME_OPTIONS`
 control the whole run and are read from the entry file.
 
+For `//SOURCES` and local `//DEPS`, set `JAVA_SRC_PATH` to an ordered list of
+search directories separated by the platform path separator (`;` on Windows,
+`:` on Unix). Relative and quoted paths search the declaring file's directory
+first, then these directories. Angle-bracket references search only
+`JAVA_SRC_PATH` for relative references. The first directory with a matching path or glob wins; a
+matching directory is scanned recursively as usual. Absolute paths are used
+directly, including in angle brackets, and relative search directories are relative to the process working
+directory. Empty search-path entries are ignored. Maven coordinates and
+`//FILES` do not use this search path.
+
+```java
+//SOURCES "local/Helper.java" <shared/Utils.java>
+//DEPS "lib/local.jar" <drivers/jdbc.jar>
+```
+
 ```text
 tools/
 ├── report.java

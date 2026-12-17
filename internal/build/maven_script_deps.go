@@ -102,16 +102,16 @@ func ReadJavaDependencyDirectivesAt(source, baseDir string) (JavaDependencyDecla
 		if value == "" {
 			return JavaDependencyDeclarations{}, fmt.Errorf("%s:%d: //DEPS requires a dependency", source, lineNo)
 		}
-		tokens, err := splitDependencyTokens(value)
+		tokens, err := splitReferenceTokens(value)
 		if err != nil {
 			return JavaDependencyDeclarations{}, fmt.Errorf("%s:%d: %w", source, lineNo, err)
 		}
 		for _, token := range tokens {
-			if spec, ok := ParseMavenDependency(token); ok {
+			if spec, ok := ParseMavenDependency(token); ok && !strings.HasPrefix(token, "<") {
 				declarations.Maven = append(declarations.Maven, spec)
 				continue
 			}
-			jars, recognized, err := ExpandLocalJarReferenceAt(baseDir, token)
+			jars, recognized, err := expandLocalJarReferenceAt(baseDir, token, true)
 			if err != nil {
 				return JavaDependencyDeclarations{}, fmt.Errorf("%s:%d: %w", source, lineNo, err)
 			}
@@ -167,6 +167,14 @@ func CollectJavaDependencyDeclarations(sources []string) (JavaDependencyDeclarat
 }
 
 func splitDependencyTokens(value string) ([]string, error) {
+	return splitTokens(value, false)
+}
+
+func splitReferenceTokens(value string) ([]string, error) {
+	return splitTokens(value, true)
+}
+
+func splitTokens(value string, references bool) ([]string, error) {
 	var tokens []string
 	var token strings.Builder
 	var quote rune
@@ -179,10 +187,18 @@ func splitDependencyTokens(value string) ([]string, error) {
 	for _, char := range value {
 		if quote != 0 {
 			if char == quote {
+				if quote == '>' {
+					token.WriteRune(char)
+				}
 				quote = 0
 			} else {
 				token.WriteRune(char)
 			}
+			continue
+		}
+		if references && char == '<' && token.Len() == 0 {
+			token.WriteRune(char)
+			quote = '>'
 			continue
 		}
 		if char == '\'' || char == '"' {
@@ -211,6 +227,10 @@ func ExpandLocalJarReference(reference string) ([]string, bool, error) {
 
 // ExpandLocalJarReferenceAt expands a local reference relative to baseDir.
 func ExpandLocalJarReferenceAt(baseDir, reference string) ([]string, bool, error) {
+	return expandLocalJarReferenceAt(baseDir, reference, false)
+}
+
+func expandLocalJarReferenceAt(baseDir, reference string, searchPath bool) ([]string, bool, error) {
 	reference = strings.TrimSpace(reference)
 	if reference == "" {
 		return nil, false, nil
@@ -222,15 +242,21 @@ func ExpandLocalJarReferenceAt(baseDir, reference string) ([]string, bool, error
 		}
 		reference = filepath.Join(home, reference[2:])
 	}
-	pattern := reference
-	if !filepath.IsAbs(pattern) {
-		pattern = filepath.Join(baseDir, pattern)
+	var matches []string
+	var err error
+	if searchPath {
+		matches, err = globDirectiveReference(baseDir, reference)
+	} else {
+		pattern := reference
+		if !filepath.IsAbs(pattern) {
+			pattern = filepath.Join(baseDir, pattern)
+		}
+		matches, err = filepath.Glob(pattern)
 	}
-	matches, err := filepath.Glob(pattern)
 	if err != nil {
 		return nil, true, fmt.Errorf("invalid JAR path pattern %q: %w", reference, err)
 	}
-	pathLike := filepath.IsAbs(reference) || strings.ContainsAny(reference, `/\\`) || strings.HasPrefix(reference, ".") || strings.HasSuffix(strings.ToLower(reference), ".jar")
+	pathLike := strings.HasPrefix(reference, "<") || filepath.IsAbs(reference) || strings.ContainsAny(reference, `/\\`) || strings.HasPrefix(reference, ".") || strings.HasSuffix(strings.ToLower(reference), ".jar")
 	if len(matches) == 0 {
 		if pathLike {
 			return nil, true, fmt.Errorf("local dependency path not found: %s", reference)

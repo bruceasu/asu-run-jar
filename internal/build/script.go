@@ -54,7 +54,12 @@ func ReadScriptDirectives(source string) (ScriptDirectives, error) {
 		default:
 			continue
 		}
-		tokens, err := splitDependencyTokens(value)
+		var tokens []string
+		if name == "SOURCES" {
+			tokens, err = splitReferenceTokens(value)
+		} else {
+			tokens, err = splitDependencyTokens(value)
+		}
 		if err != nil {
 			return ScriptDirectives{}, fmt.Errorf("%s:%d: %w", source, lineNo, err)
 		}
@@ -112,11 +117,7 @@ func directiveLine(line string) (name, value string, ok bool) {
 }
 
 func expandSourceReference(baseDir, reference string) ([]string, error) {
-	pattern := reference
-	if !filepath.IsAbs(pattern) {
-		pattern = filepath.Join(baseDir, pattern)
-	}
-	matches, err := filepath.Glob(pattern)
+	matches, err := globDirectiveReference(baseDir, reference)
 	if err != nil {
 		return nil, fmt.Errorf("invalid source pattern %q: %w", reference, err)
 	}
