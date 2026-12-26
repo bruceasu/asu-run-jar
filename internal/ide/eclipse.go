@@ -3,7 +3,6 @@ package ide
 import (
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -11,28 +10,9 @@ import (
 )
 
 func GenerateEclipse(folder string) error {
-	// If folder is "." or current directory, use current directory
-	baseDir := folder
-	if folder == "." {
-		var err error
-		baseDir, err = os.Getwd()
-		if err != nil {
-			return fmt.Errorf("failed to get current directory: %w", err)
-		}
-	} else {
-		abs, err := filepath.Abs(folder)
-		if err != nil {
-			return fmt.Errorf("failed to resolve path %s: %w", folder, err)
-		}
-		baseDir = abs
-	}
-
-	// Create directories
-	dirs := []string{filepath.Join(baseDir, "src"), filepath.Join(baseDir, "lib"), filepath.Join(baseDir, "classes"), filepath.Join(baseDir, "bin")}
-	for _, dir := range dirs {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return fmt.Errorf("failed to create directory %s: %w", dir, err)
-		}
+	baseDir, err := prepareIDEProject(folder)
+	if err != nil {
+		return err
 	}
 
 	// Create .project
@@ -54,7 +34,7 @@ func GenerateEclipse(folder string) error {
 		<nature>org.eclipse.jdt.core.javanature</nature>
 	</natures>
 </projectDescription>`
-	if err := os.WriteFile(projectPath, []byte(projectContent), 0644); err != nil {
+	if err := writeIDEFile(projectPath, projectContent); err != nil {
 		return fmt.Errorf("failed to write .project: %w", err)
 	}
 
@@ -65,7 +45,7 @@ func GenerateEclipse(folder string) error {
 <classpath>
 	<classpathentry kind="src" path="src"/>
 	<classpathentry kind="con" path="org.eclipse.jdt.launching.JRE_CONTAINER"/>`)
-	err := filepath.WalkDir(filepath.Join(baseDir, "lib"), func(path string, entry fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(filepath.Join(baseDir, "lib"), func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -85,8 +65,7 @@ func GenerateEclipse(folder string) error {
 	classpath.WriteString(`
 	<classpathentry kind="output" path="classes"/>
 </classpath>`)
-	classpathContent := classpath.String()
-	if err := os.WriteFile(classpathPath, []byte(classpathContent), 0644); err != nil {
+	if err := writeIDEFile(classpathPath, classpath.String()); err != nil {
 		return fmt.Errorf("failed to write .classpath: %w", err)
 	}
 

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bruceasu/asu-run-jar/internal/build"
 )
 
 func TestJShellRunsScriptWithDefaultImportsAndExits(t *testing.T) {
@@ -75,7 +77,7 @@ func TestReadMainClassContinuationAndSections(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := readMainClass(r.File[0])
+		got, _, err := build.ReadManifest(r.File[0])
 		r.Close()
 		if err != nil || got != tc.want {
 			t.Fatalf("got %q, %v; want %q", got, err, tc.want)
@@ -97,6 +99,39 @@ func TestRelativeJDKExecutableResolvesAbsoluteHome(t *testing.T) {
 	got, err := resolveJDKHome(path)
 	if err != nil || !filepath.IsAbs(got) || got != filepath.Join(root, "jdk") {
 		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestJavaDryRunDoesNotStageFiles(t *testing.T) {
+	if _, err := exec.LookPath("javac"); err != nil {
+		t.Skip("javac unavailable")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "Main.java")
+	if err := os.WriteFile(source, []byte("//FILES copy.txt=Main.java\nclass Main {}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunJava(source, nil, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "copy.txt")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run staged a file, stat error %v", err)
+	}
+}
+
+func TestJavaVersionIgnoresToolOptionNumbers(t *testing.T) {
+	java, err := exec.LookPath("java")
+	if err != nil {
+		t.Skip("java unavailable")
+	}
+	t.Setenv("JAVA_TOOL_OPTIONS", "")
+	want, err := javaMajorVersion(java)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JAVA_TOOL_OPTIONS", "-Xmx256m")
+	if got, err := javaMajorVersion(java); err != nil || got != want {
+		t.Fatalf("got Java %d, %v, want %d", got, err, want)
 	}
 }
 

@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/bruceasu/asu-run-jar/internal/build"
 )
 
 // Run dispatches a JAR, Java source file, or JShell script to its runtime.
@@ -93,7 +95,7 @@ func RunJar(jarPath string, args []string, dryRun bool, jdkSelector string) erro
 	if manifest == nil {
 		return fmt.Errorf("JAR %s has dependencies.lib but no manifest", jarPath)
 	}
-	mainClass, err := readMainClass(manifest)
+	mainClass, _, err := build.ReadManifest(manifest)
 	if err != nil {
 		return err
 	}
@@ -143,7 +145,7 @@ func jarRequiredJavaVersion(jarPath string) (int, error) {
 	if manifest == nil {
 		return 0, nil
 	}
-	mainClass, err := readMainClass(manifest)
+	mainClass, _, err := build.ReadManifest(manifest)
 	if err != nil || mainClass == "" {
 		return 0, err
 	}
@@ -172,35 +174,6 @@ func jarRequiredJavaVersion(jarPath string) (int, error) {
 		return 0, nil
 	}
 	return 0, nil
-}
-
-func readMainClass(file *zip.File) (string, error) {
-	rc, err := file.Open()
-	if err != nil {
-		return "", fmt.Errorf("read JAR manifest: %w", err)
-	}
-	defer rc.Close()
-	scanner := bufio.NewScanner(rc)
-	var mainClass string
-	readingMain := false
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			break // Only the main manifest section defines the entry point.
-		}
-		if strings.HasPrefix(line, " ") {
-			if readingMain {
-				mainClass += line[1:]
-			}
-			continue
-		}
-		key, value, _ := strings.Cut(line, ":")
-		readingMain = strings.EqualFold(key, "Main-Class")
-		if readingMain {
-			mainClass = strings.TrimSpace(value)
-		}
-	}
-	return mainClass, scanner.Err()
 }
 
 func readDependencyList(file *zip.File, jarDir string) ([]string, error) {

@@ -3,7 +3,6 @@ package build
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -30,20 +29,21 @@ func RunCommandDir(dir, name string, args ...string) (string, string, error) {
 func SamePath(a, b string) bool {
 	ap, err := filepath.Abs(a)
 	if err != nil {
-		ap = filepath.Clean(a)
-	} else {
-		ap = filepath.Clean(ap)
+		ap = a
 	}
 	bp, err := filepath.Abs(b)
 	if err != nil {
-		bp = filepath.Clean(b)
-	} else {
-		bp = filepath.Clean(bp)
+		bp = b
 	}
+	return pathKey(ap) == pathKey(bp)
+}
+
+func pathKey(path string) string {
+	path = filepath.Clean(path)
 	if runtime.GOOS == "windows" {
-		return strings.EqualFold(ap, bp)
+		return strings.ToLower(path)
 	}
-	return ap == bp
+	return path
 }
 
 // Info prints an info message
@@ -54,42 +54,4 @@ func Info(f string, a ...any) {
 // Ok prints a success message
 func Ok(f string, a ...any) {
 	fmt.Printf("[OK]   "+f+"\n", a...)
-}
-
-// Fail prints an error message and exits with code 1
-func Fail(err error) {
-	fmt.Fprintf(os.Stderr, "[ERR]  %v\n", err)
-	os.Exit(1)
-}
-
-// MustAbs returns the absolute path or fails
-func MustAbs(p string) string {
-	ap, err := filepath.Abs(p)
-	if err != nil {
-		Fail(err)
-	}
-	return ap
-}
-
-// MustGetwd returns the current working directory or fails
-func MustGetwd() string {
-	wd, err := os.Getwd()
-	if err != nil {
-		Fail(err)
-	}
-	return wd
-}
-
-// MustRel returns the relative path or fails
-func MustRel(base, p string) string {
-	rel, err := filepath.Rel(base, p)
-	if err != nil {
-		Fail(err)
-	}
-	return rel
-}
-
-// ToSlash converts path to use forward slashes
-func ToSlash(p string) string {
-	return filepath.ToSlash(p)
 }

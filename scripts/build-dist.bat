@@ -118,7 +118,6 @@ jpackage ^
  --dest %DIST_DIR% ^
  --java-options "-Xms256m" ^
  --java-options "-Xmx1g" ^
- --java-options "-DJASYPT_ENCRYPTOR_PASSWORD=fxtf-daily-stat-secret" ^
  --win-console
 
 if errorlevel 1 (

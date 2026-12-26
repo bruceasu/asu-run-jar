@@ -3,8 +3,6 @@ package build
 import (
 	"encoding/xml"
 	"fmt"
-	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -12,40 +10,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"time"
 )
-
-// IsMavenCoordinate 判断是否为 Maven 坐标格式: groupId:artifactId:version
-func IsMavenCoordinate(s string) bool {
-	// Windows 绝对路径判断 (如 C:\path 或 D:\path)
-	if len(s) >= 3 && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
-		return false
-	}
-
-	// Linux/Mac 绝对路径判断 (以 / 开头)
-	if strings.HasPrefix(s, "/") {
-		return false
-	}
-
-	// 包含路径分隔符的不是 Maven 坐标
-	if strings.Contains(s, "/") || strings.Contains(s, "\\") {
-		return false
-	}
-
-	// Maven 坐标格式：groupId:artifactId:version
-	parts := strings.Split(s, ":")
-	if len(parts) != 3 {
-		return false
-	}
-
-	// 三个部分都不能为空
-	for _, part := range parts {
-		if strings.TrimSpace(part) == "" {
-			return false
-		}
-	}
-
-	return true
-}
 
 // ResolveMavenDependency 解析 Maven 依赖：groupId:artifactId:version -> 本地路径或下载
 func ResolveMavenDependency(coordinate string) (string, error) {
@@ -54,6 +20,11 @@ func ResolveMavenDependency(coordinate string) (string, error) {
 		return "", fmt.Errorf("invalid Maven coordinate format: %s (expected groupId:artifactId:version)", coordinate)
 	}
 
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, `/\?#`) {
+			return "", fmt.Errorf("invalid Maven coordinate: %s", coordinate)
+		}
+	}
 	groupId := parts[0]
 	artifactId := parts[1]
 	version := parts[2]
@@ -70,8 +41,13 @@ func ResolveMavenDependency(coordinate string) (string, error) {
 
 	// 检查本地文件是否存在
 	if _, err := os.Stat(localPath); err == nil {
+		if err := ValidateJar(localPath); err != nil {
+			return "", fmt.Errorf("invalid cached JAR %s: %w", localPath, err)
+		}
 		Info("[MAVEN] Found locally: %s", coordinate)
 		return localPath, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
 	}
 
 	// 本地不存在，尝试从 Maven 中央仓库下载
@@ -92,37 +68,32 @@ func DownloadMavenArtifact(groupId, artifactId, version, destPath string) error 
 	url := fmt.Sprintf("https://repo1.maven.org/maven2/%s/%s/%s/%s",
 		groupPath, artifactId, version, jarFileName)
 
-	// 创建目标目录
-	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
-		return fmt.Errorf("failed to create directory: %w", err)
-	}
+	return downloadJar(url, destPath)
+}
 
-	// 下载文件
-	resp, err := http.Get(url)
+func downloadJar(url, destPath string) error {
+	client := http.Client{Timeout: 2 * time.Minute}
+	resp, err := client.Get(url)
 	if err != nil {
-		return fmt.Errorf("HTTP request failed: %w", err)
+		return fmt.Errorf("download JAR: %w", err)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d: artifact not found at %s", resp.StatusCode, url)
+		return fmt.Errorf("download JAR: HTTP %s", resp.Status)
 	}
-
-	// 写入文件
-	out, err := os.Create(destPath)
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := stageFile(dir, resp.Body)
 	if err != nil {
-		return fmt.Errorf("failed to create file: %w", err)
+		return fmt.Errorf("download JAR body: %w", err)
 	}
-	defer out.Close()
-
-	written, err := io.Copy(out, resp.Body)
-	if err != nil {
-		os.Remove(destPath) // 清理失败的下载
-		return fmt.Errorf("failed to write file: %w", err)
+	defer os.Remove(tmp)
+	if err := ValidateJar(tmp); err != nil {
+		return fmt.Errorf("invalid downloaded JAR: %w", err)
 	}
-
-	Info("[MAVEN] Downloaded %d bytes", written)
-	return nil
+	return os.Rename(tmp, destPath)
 }
 
 // DetectMavenProject 检测是否为 Maven 项目
@@ -134,20 +105,23 @@ func DetectMavenProject() bool {
 	return false
 }
 
-// FindMavenCommand 查找 Maven 命令（优先 mvnw，其次 mvn）
+// FindMavenCommand prefers the wrapper in the current project.
 func FindMavenCommand() string {
-	// 优先使用 Maven Wrapper
-	if runtime.GOOS == "windows" {
-		if _, err := os.Stat("mvnw.cmd"); err == nil {
-			return ".\\mvnw.cmd"
-		}
-	} else {
-		if _, err := os.Stat("mvnw"); err == nil {
-			return "./mvnw"
-		}
-	}
+	return MavenCommandIn(".")
+}
 
-	// 使用系统 Maven
+func MavenCommandIn(dir string) string {
+	name := "mvnw"
+	if runtime.GOOS == "windows" {
+		name = "mvnw.cmd"
+	}
+	path := filepath.Join(dir, name)
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		if filepath.Dir(path) == "." {
+			return "." + string(filepath.Separator) + name
+		}
+		return path
+	}
 	return "mvn"
 }
 
@@ -160,25 +134,6 @@ func MavenCompile() error {
 	outb, errb, err := Run(cmd)
 	if err != nil {
 		return fmt.Errorf("Maven compile failed: %v\n%s\n%s", err, outb, errb)
-	}
-	return nil
-}
-
-// MavenCopyDependencies 使用 Maven 插件复制依赖
-func MavenCopyDependencies() error {
-	mvnCmd := FindMavenCommand()
-	Info("[MAVEN] Copying dependencies to target/lib")
-	if err := os.RemoveAll(filepath.Join("target", "lib")); err != nil {
-		return fmt.Errorf("clean copied Maven dependencies: %w", err)
-	}
-
-	cmd := exec.Command(mvnCmd,
-		"dependency:copy-dependencies",
-		"-DoutputDirectory=target/lib",
-		"-DincludeScope=runtime")
-	outb, errb, err := Run(cmd)
-	if err != nil {
-		return fmt.Errorf("Maven copy dependencies failed: %v\n%s\n%s", err, outb, errb)
 	}
 	return nil
 }
@@ -267,95 +222,42 @@ func ExtractMainClassFromPom() (string, error) {
 	}
 	propertyRef := regexp.MustCompile(`\$\{([^}]+)\}`)
 	for range 10 {
-		unresolved := false
-		mainClass = propertyRef.ReplaceAllStringFunc(mainClass, func(reference string) string {
-			name := propertyRef.FindStringSubmatch(reference)[1]
-			value, ok := properties[name]
-			if !ok {
-				unresolved = true
-				return reference
-			}
-			return value
-		})
-		if !unresolved {
+		if !propertyRef.MatchString(mainClass) {
 			return strings.TrimSpace(mainClass), nil
 		}
-		if !strings.Contains(mainClass, "${") {
-			return strings.TrimSpace(mainClass), nil
+		previous := mainClass
+		mainClass = propertyRef.ReplaceAllStringFunc(mainClass, func(reference string) string {
+			if value, ok := properties[reference[2:len(reference)-1]]; ok {
+				return value
+			}
+			return reference
+		})
+		if mainClass == previous {
+			break
 		}
 	}
 	return "", fmt.Errorf("main class contains unresolved Maven properties: %s", mainClass)
 }
 
-// BuildMavenJar 构建 Maven 普通 JAR（从 target/classes）
-func BuildMavenJar(jarPath, mainClass string, expLib bool) error {
-	classesDir := "target/classes"
-	if _, err := os.Stat(classesDir); err != nil {
-		return fmt.Errorf("target/classes not found: %w", err)
-	}
-
-	// 如果 target/lib 尚不存在（例如没有声明运行时依赖），运行时依赖列表为空。
-	libDir := "target/lib"
-
-	// 收集依赖（用于生成 Class-Path）
-	var deps []string
-	if _, err := os.Stat(libDir); err == nil {
-		filepath.Walk(libDir, func(p string, info fs.FileInfo, err error) error {
-			if err == nil && !info.IsDir() && strings.HasSuffix(p, ".jar") {
-				deps = append(deps, p)
-			}
-			return nil
-		})
-	}
-
-	if err := BuildJar(jarPath, classesDir, mainClass, false, deps); err != nil {
+// BuildMavenJar packages the compiled project and its current runtime dependencies.
+func BuildMavenJar(jarPath, mainClass string, staticMode bool) error {
+	deps, err := collectJars(filepath.Join("target", "lib"))
+	if err != nil {
 		return err
+	}
+	if err := BuildJar(jarPath, filepath.Join("target", "classes"), mainClass, staticMode, deps); err != nil {
+		return err
+	}
+	if staticMode {
+		return nil
 	}
 	return CopyExplib(filepath.Dir(jarPath), deps)
-}
-
-// BuildMavenFatJar 构建 Maven Fat JAR
-func BuildMavenFatJar(jarPath, mainClass string) error {
-	classesDir := "target/classes"
-	if _, err := os.Stat(classesDir); err != nil {
-		return fmt.Errorf("target/classes not found: %w", err)
-	}
-
-	// 收集所有依赖
-	var deps []string
-	libDir := "target/lib"
-	if _, err := os.Stat(libDir); err == nil {
-		filepath.Walk(libDir, func(p string, info fs.FileInfo, err error) error {
-			if err == nil && !info.IsDir() && strings.HasSuffix(p, ".jar") {
-				abs, _ := filepath.Abs(p)
-				deps = append(deps, abs)
-			}
-			return nil
-		})
-	}
-
-	Info("[MAVEN] Building Fat JAR with %d dependencies", len(deps))
-
-	// 创建 manifest
-	manifest, err := os.CreateTemp("", "MANIFEST-*.mf")
-	if err != nil {
-		return fmt.Errorf("create manifest: %w", err)
-	}
-	defer os.Remove(manifest.Name())
-
-	if err := WriteManifest(manifest.Name(), mainClass, deps, true); err != nil {
-		return err
-	}
-	manifest.Close()
-
-	// 使用 BuildFatJar 函数
-	return BuildFatJar(jarPath, classesDir, manifest.Name(), deps)
 }
 
 // BuildMavenProject 处理 Maven 项目的完整构建流程
 func BuildMavenProject(
 	mainFQCN, outDir, jarName string,
-	skipJar, staticMode, expLib bool,
+	skipJar, staticMode bool,
 ) (jarPath, mainClass string, err error) {
 	// Maven 项目构建流程
 	Info("[MAVEN] Detected Maven project")
@@ -368,15 +270,17 @@ func BuildMavenProject(
 
 	// 推断主类
 	mainClass = strings.TrimSpace(mainFQCN)
-	if mainClass == "" {
-		// 尝试从 pom.xml 读取主类
-		if mc, err := ExtractMainClassFromPom(); err == nil && mc != "" {
-			mainClass = mc
+	if mainClass == "" && !skipJar {
+		mainClass, err = ExtractMainClassFromPom()
+		if err != nil {
+			return "", "", fmt.Errorf("read Maven main class: %w", err)
+		}
+		if mainClass != "" {
 			Info("[MAVEN] Found main class from pom.xml: %s", mainClass)
 		}
 	}
 
-	if mainClass == "" {
+	if mainClass == "" && !skipJar {
 		Info("[HINT] Main class not specified. Set -main com.example.Main if you want a runnable JAR.")
 	}
 
@@ -389,39 +293,13 @@ func BuildMavenProject(
 	if !skipJar && mainClass != "" {
 		jarPath = filepath.Join(outDir, jarName)
 
-		if staticMode {
-			// Fat JAR 模式：先 explib，再合并
-			Info("[MAVEN] Building Fat JAR with dependencies")
-			if err := MavenCopyDependencies(); err != nil {
-				return "", "", err
-			}
-			// 从 target/classes 和依赖构建 Fat JAR
-			if err := BuildMavenFatJar(jarPath, mainClass); err != nil {
-				return "", "", err
-			}
-			Ok("[MAVEN] Built Fat JAR: %s", jarPath)
-		} else if expLib {
-			// explib 模式：使用 Maven 插件复制依赖
-			Info("[MAVEN] Copying dependencies using Maven")
-			if err := MavenCopyDependencies(); err != nil {
-				return "", "", err
-			}
-			// 构建普通 JAR
-			if err := BuildMavenJar(jarPath, mainClass, expLib); err != nil {
-				return "", "", err
-			}
-			Ok("[MAVEN] Built JAR with external dependencies: %s", jarPath)
-		} else {
-			// 普通模式：复制当前依赖图后打包项目代码。
-			if err := MavenCopyDependencies(); err != nil {
-				return "", "", err
-			}
-			if err := BuildMavenJar(jarPath, mainClass, expLib); err != nil {
-				return "", "", err
-			}
-			Ok("[MAVEN] Built JAR: %s", jarPath)
+		if err := MavenCopyDependenciesTo(filepath.Join("target", "lib")); err != nil {
+			return "", "", err
 		}
-
+		if err := BuildMavenJar(jarPath, mainClass, staticMode); err != nil {
+			return "", "", err
+		}
+		Ok("[MAVEN] Built JAR: %s", jarPath)
 		Info(`[RUN] java -jar "%s"`, jarPath)
 	}
 

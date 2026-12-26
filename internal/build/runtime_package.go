@@ -2,13 +2,13 @@ package build
 
 import (
 	"archive/zip"
-	"bytes"
 	"fmt"
 	"io"
-	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -23,11 +23,6 @@ func BuildRuntimeAppImage(
 	if err != nil {
 		return fmt.Errorf("resolve jar path: %w", err)
 	}
-	if _, err := os.Stat(jarAbs); err != nil {
-		return fmt.Errorf("jar not found: %s", jarAbs)
-	}
-
-	jarDir := filepath.Dir(jarAbs)
 	jarName := filepath.Base(jarAbs)
 
 	if strings.TrimSpace(appName) == "" {
@@ -39,54 +34,84 @@ func BuildRuntimeAppImage(
 	if strings.TrimSpace(distDir) == "" {
 		distDir = filepath.Join(outDir, "dist")
 	}
-	if strings.TrimSpace(mainClass) == "" {
-		mainClass = detectMainClassFromManifest(jarAbs)
+	if !filepath.IsLocal(appName) || filepath.Base(appName) != appName || appName == "." {
+		return fmt.Errorf("invalid runtime application name %q", appName)
+	}
+	imageName := appName
+	if runtime.GOOS == "darwin" {
+		imageName += ".app"
+	}
+	appDir := filepath.Join(distDir, imageName)
+	for _, path := range []string{runtimeImageDir, appDir} {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("runtime output already exists: %s; choose a new output path", path)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("inspect runtime output: %w", err)
+		}
 	}
 
 	if err := mustHave("jdeps", "jlink", "jpackage"); err != nil {
 		return err
 	}
 
-	modules, err := detectModules(jarAbs, jarDir)
+	// Keep jpackage's input separate from its destination and unrelated files.
+	parent := filepath.Dir(runtimeImageDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return fmt.Errorf("create runtime parent dir: %w", err)
+	}
+	work, err := os.MkdirTemp(parent, ".ajava-runtime-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
+	input := filepath.Join(work, "input")
+	detectedMain, libs, err := prepareRuntimeInput(jarAbs, input)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(mainClass) == "" {
+		mainClass = detectedMain
+	}
+	if mainClass == "" {
+		return fmt.Errorf("no Main-Class in %s; specify -runtime-main-class", jarName)
+	}
+	modules, err := detectModules(filepath.Join(input, jarName), libs)
 	if err != nil {
 		return err
 	}
 	modules = mergeModuleList(modules, addModules)
 	Info("[RUNTIME] Modules for jlink: %s", modules)
 
-	if err := os.RemoveAll(runtimeImageDir); err != nil {
-		return fmt.Errorf("clean runtime dir: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(runtimeImageDir), 0o755); err != nil {
-		return fmt.Errorf("create runtime parent dir: %w", err)
-	}
-	if err := os.MkdirAll(distDir, 0o755); err != nil {
-		return fmt.Errorf("create dist dir: %w", err)
-	}
-
+	stagedRuntime := filepath.Join(work, "runtime")
 	jlinkArgs := []string{
 		"--add-modules", modules,
 		"--strip-debug",
 		"--compress=2",
 		"--no-header-files",
 		"--no-man-pages",
-		"--output", runtimeImageDir,
+		"--output", stagedRuntime,
 	}
 	Info("[RUNTIME] Running jlink...")
 	if out, errb, err := Run(exec.Command("jlink", jlinkArgs...)); err != nil {
 		return fmt.Errorf("jlink failed: %v\n%s\n%s", err, out, errb)
 	}
 
+	if err := os.MkdirAll(distDir, 0o755); err != nil {
+		return fmt.Errorf("create dist dir: %w", err)
+	}
+	stagedDist, err := os.MkdirTemp(distDir, ".ajava-dist-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stagedDist)
 	jpackageArgs := []string{
 		"--type", "app-image",
 		"--name", appName,
-		"--input", jarDir,
+		"--input", input,
 		"--main-jar", jarName,
-		"--runtime-image", runtimeImageDir,
-		"--dest", distDir,
-	}
-	if strings.TrimSpace(mainClass) != "" {
-		jpackageArgs = append(jpackageArgs, "--main-class", mainClass)
+		"--main-class", mainClass,
+		"--runtime-image", stagedRuntime,
+		"--dest", stagedDist,
 	}
 	for _, opt := range splitJavaOptions(javaOpts) {
 		jpackageArgs = append(jpackageArgs, "--java-options", opt)
@@ -100,7 +125,16 @@ func BuildRuntimeAppImage(
 		return fmt.Errorf("jpackage failed: %v\n%s\n%s", err, out, errb)
 	}
 
-	Ok("[RUNTIME] App image created: %s", filepath.Join(distDir, appName))
+	if err := os.Rename(stagedRuntime, runtimeImageDir); err != nil {
+		return fmt.Errorf("publish runtime: %w", err)
+	}
+	if err := os.Rename(filepath.Join(stagedDist, imageName), appDir); err != nil {
+		if rollbackErr := os.Rename(runtimeImageDir, stagedRuntime); rollbackErr != nil {
+			return fmt.Errorf("publish application: %w; runtime remains at %s: %v", err, runtimeImageDir, rollbackErr)
+		}
+		return fmt.Errorf("publish application: %w", err)
+	}
+	Ok("[RUNTIME] App image created: %s", appDir)
 	return nil
 }
 
@@ -113,21 +147,77 @@ func mustHave(cmds ...string) error {
 	return nil
 }
 
-func detectModules(jarPath, jarDir string) (string, error) {
+func prepareRuntimeInput(jarPath, input string) (string, []string, error) {
+	if err := os.Mkdir(input, 0o755); err != nil {
+		return "", nil, err
+	}
+	staged := filepath.Join(input, filepath.Base(jarPath))
+	if err := copyFile(jarPath, staged); err != nil {
+		return "", nil, fmt.Errorf("stage application JAR: %w", err)
+	}
+	archive, err := zip.OpenReader(staged)
+	if err != nil {
+		return "", nil, fmt.Errorf("open application JAR: %w", err)
+	}
+	defer archive.Close()
+	var mainClass, classPath string
+	for _, file := range archive.File {
+		if strings.EqualFold(file.Name, "META-INF/MANIFEST.MF") {
+			mainClass, classPath, err = ReadManifest(file)
+			if err != nil {
+				return "", nil, err
+			}
+			break
+		}
+	}
+
+	var libs []string
+	for _, entry := range strings.Fields(classPath) {
+		path, err := url.PathUnescape(entry)
+		if err != nil || !filepath.IsLocal(path) || !strings.EqualFold(filepath.Ext(path), ".jar") {
+			return "", nil, fmt.Errorf("runtime needs a relative JAR Class-Path entry, got %q", entry)
+		}
+		target := filepath.Join(input, path)
+		if SamePath(staged, target) {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return "", nil, err
+		}
+		if err := copyFile(filepath.Join(filepath.Dir(jarPath), path), target); err != nil {
+			return "", nil, fmt.Errorf("stage runtime dependency %s: %w", entry, err)
+		}
+		libs = append(libs, target)
+	}
+	return mainClass, libs, nil
+}
+
+var jdepsVersion = regexp.MustCompile(`(?m)^(\d+)(?:[.\-+\s]|$)`)
+
+func detectModules(jarPath string, libs []string) (string, error) {
+	version, stderr, err := Run(exec.Command("jdeps", "--version"))
+	if err != nil {
+		return "", fmt.Errorf("query jdeps version: %w: %s", err, stderr)
+	}
+	match := jdepsVersion.FindStringSubmatch(version)
+	if match == nil {
+		return "", fmt.Errorf("unrecognized jdeps version %q", strings.TrimSpace(version))
+	}
 	args := []string{
 		"--ignore-missing-deps",
-		"--multi-release", "25",
+		"--multi-release", match[1],
 		"--recursive",
 		"--print-module-deps",
 	}
 
-	libs, analysisJar, cleanup, err := collectRuntimeDependencyJars(jarPath, jarDir)
+	nested, analysisJar, cleanup, err := collectRuntimeDependencyJars(jarPath)
 	if err != nil {
 		return "", err
 	}
 	if cleanup != nil {
 		defer cleanup()
 	}
+	libs = append(libs, nested...)
 	if len(libs) > 0 {
 		args = append(args, "--class-path", strings.Join(libs, string(os.PathListSeparator)))
 	}
@@ -148,25 +238,8 @@ func detectModules(jarPath, jarDir string) (string, error) {
 	return "", fmt.Errorf("jdeps returned empty module list")
 }
 
-func collectRuntimeDependencyJars(jarPath, jarDir string) ([]string, string, func(), error) {
+func collectRuntimeDependencyJars(jarPath string) ([]string, string, func(), error) {
 	var jars []string
-	libDir := filepath.Join(jarDir, "lib")
-	err := filepath.WalkDir(libDir, func(path string, entry fs.DirEntry, walkErr error) error {
-		if os.IsNotExist(walkErr) {
-			return nil
-		}
-		if walkErr != nil {
-			return walkErr
-		}
-		if !entry.IsDir() && strings.EqualFold(filepath.Ext(path), ".jar") {
-			jars = append(jars, path)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, "", nil, fmt.Errorf("scan external runtime dependencies: %w", err)
-	}
-
 	archive, err := zip.OpenReader(jarPath)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("open application JAR for module analysis: %w", err)
@@ -310,47 +383,4 @@ func mergeModuleList(detected, extra string) string {
 	}
 	sort.Strings(mods)
 	return strings.Join(mods, ",")
-}
-
-func detectMainClassFromManifest(jarPath string) string {
-	r, err := zip.OpenReader(jarPath)
-	if err != nil {
-		return ""
-	}
-	defer r.Close()
-
-	for _, f := range r.File {
-		if strings.EqualFold(f.Name, "META-INF/MANIFEST.MF") {
-			rc, err := f.Open()
-			if err != nil {
-				return ""
-			}
-			defer rc.Close()
-
-			var buf bytes.Buffer
-			_, _ = buf.ReadFrom(rc)
-			var lastKey string
-			var mainClass string
-			for _, raw := range strings.Split(buf.String(), "\n") {
-				line := strings.TrimRight(raw, "\r")
-				if strings.HasPrefix(line, " ") && lastKey == "Main-Class" {
-					mainClass += strings.TrimSpace(line)
-					continue
-				}
-				parts := strings.SplitN(line, ":", 2)
-				if len(parts) != 2 {
-					lastKey = ""
-					continue
-				}
-				key := strings.TrimSpace(parts[0])
-				val := strings.TrimSpace(parts[1])
-				lastKey = key
-				if strings.EqualFold(key, "Main-Class") {
-					mainClass = val
-				}
-			}
-			return mainClass
-		}
-	}
-	return ""
 }

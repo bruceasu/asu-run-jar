@@ -2,6 +2,7 @@ package build
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -225,36 +226,48 @@ func expandScriptFile(baseDir, token string) ([]ScriptFile, error) {
 
 func validateScriptTarget(target string) error {
 	clean := filepath.Clean(filepath.FromSlash(target))
-	if filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+	if !filepath.IsLocal(clean) || clean == "." {
 		return fmt.Errorf("//FILES target must stay inside the output: %s", target)
 	}
 	return nil
 }
 
-// ResolveScriptSources follows local //SOURCES directives recursively while
-// preventing cycles. The main source is always first in the returned list.
-func ResolveScriptSources(mainSource string) ([]string, error) {
-	mainAbs, err := filepath.Abs(mainSource)
-	if err != nil {
-		return nil, fmt.Errorf("resolve main source: %w", err)
-	}
-	queue := []string{mainAbs}
-	seen := map[string]bool{}
-	var result []string
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
-		key := filepath.Clean(current)
+// ResolveScript follows //SOURCES recursively, keeping the entry file first.
+// Only that file controls runtime options, compiler options and staged files.
+func ResolveScript(mainSource string) (ScriptDirectives, error) {
+	return resolveSources([]string{mainSource}, false)
+}
+
+func resolveSources(roots []string, project bool) (ScriptDirectives, error) {
+	var result ScriptDirectives
+	queue := append([]string(nil), roots...)
+	seen := make(map[string]bool)
+	for i := 0; i < len(queue); i++ {
+		source, err := filepath.Abs(queue[i])
+		if err != nil {
+			return ScriptDirectives{}, fmt.Errorf("resolve source: %w", err)
+		}
+		key := pathKey(source)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		result = append(result, current)
-		directives, err := ReadScriptDirectives(current)
+		d, err := ReadScriptDirectives(source)
 		if err != nil {
-			return nil, err
+			return ScriptDirectives{}, err
 		}
-		queue = append(queue, directives.Sources...)
+		queue = append(queue, d.Sources...)
+		result.Sources = append(result.Sources, source)
+		if i == 0 {
+			result.JDK, result.RuntimeOptions = d.JDK, d.RuntimeOptions
+		}
+		if project || i == 0 {
+			result.Files = append(result.Files, d.Files...)
+			result.CompileOptions = append(result.CompileOptions, d.CompileOptions...)
+		}
+	}
+	if project {
+		sort.Strings(result.Sources)
 	}
 	return result, nil
 }
@@ -268,7 +281,7 @@ func CopyScriptFiles(destination string, files []ScriptFile) error {
 			return err
 		}
 		target := filepath.Join(destination, filepath.FromSlash(file.Target))
-		key := strings.ToLower(filepath.Clean(target))
+		key := pathKey(target)
 		if previous, ok := seen[key]; ok {
 			if filepath.Clean(previous) == filepath.Clean(file.Source) {
 				continue
@@ -291,7 +304,7 @@ func CopyScriptFiles(destination string, files []ScriptFile) error {
 }
 
 // StageScriptFiles places declared resources in a script's execution
-// directory. Existing files are preserved unless they are the same source.
+// directory. Existing files are never overwritten.
 func StageScriptFiles(destination string, files []ScriptFile) error {
 	root, err := filepath.Abs(destination)
 	if err != nil {
@@ -305,11 +318,6 @@ func StageScriptFiles(destination string, files []ScriptFile) error {
 		if SamePath(target, file.Source) {
 			continue
 		}
-		if _, err := os.Stat(target); err == nil {
-			return fmt.Errorf("//FILES target already exists; refusing to overwrite: %s", target)
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("inspect //FILES target %s: %w", target, err)
-		}
 		data, err := os.ReadFile(file.Source)
 		if err != nil {
 			return fmt.Errorf("read resource %s: %w", file.Source, err)
@@ -317,7 +325,26 @@ func StageScriptFiles(destination string, files []ScriptFile) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return fmt.Errorf("create resource directory: %w", err)
 		}
-		if err := os.WriteFile(target, data, 0o644); err != nil {
+		out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if os.IsExist(err) {
+			existing, readErr := os.ReadFile(target)
+			if readErr != nil {
+				return fmt.Errorf("read existing resource %s: %w", target, readErr)
+			}
+			if bytes.Equal(existing, data) {
+				continue
+			}
+			return fmt.Errorf("//FILES target already exists with different content: %s", target)
+		}
+		if err != nil {
+			return fmt.Errorf("create resource %s: %w", target, err)
+		}
+		_, err = out.Write(data)
+		if closeErr := out.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			os.Remove(target)
 			return fmt.Errorf("stage resource %s: %w", target, err)
 		}
 	}

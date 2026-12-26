@@ -24,27 +24,12 @@ func GenerateToolScript(path string) error {
 	if err != nil {
 		return fmt.Errorf("resolve output path: %w", err)
 	}
-	if _, err := os.Stat(absPath); err == nil {
-		return fmt.Errorf("file already exists: %s", absPath)
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("inspect output path: %w", err)
-	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
 	content := strings.ReplaceAll(toolScriptTemplate, "{{CLASS}}", className)
-	file, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
+	if err := createFile(absPath, content); err != nil {
 		return fmt.Errorf("create tool script: %w", err)
-	}
-	if _, err := file.WriteString(content); err != nil {
-		file.Close()
-		os.Remove(absPath)
-		return fmt.Errorf("write tool script: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		os.Remove(absPath)
-		return fmt.Errorf("close tool script: %w", err)
 	}
 	fmt.Printf("Generated Java tool template: %s\n", absPath)
 	return nil

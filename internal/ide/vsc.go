@@ -2,35 +2,15 @@ package ide
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/bruceasu/asu-run-jar/internal/build"
 )
 
 func GenerateVSC(folder string) error {
-	// If folder is "." or current directory, use current directory
-	baseDir := folder
-	if folder == "." {
-		var err error
-		baseDir, err = os.Getwd()
-		if err != nil {
-			return fmt.Errorf("failed to get current directory: %w", err)
-		}
-	} else {
-		abs, err := filepath.Abs(folder)
-		if err != nil {
-			return fmt.Errorf("failed to resolve path %s: %w", folder, err)
-		}
-		baseDir = abs
-	}
-
-	// Create directories
-	dirs := []string{filepath.Join(baseDir, ".vscode"), filepath.Join(baseDir, "src"), filepath.Join(baseDir, "lib"), filepath.Join(baseDir, "classes"), filepath.Join(baseDir, "bin")}
-	for _, dir := range dirs {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return fmt.Errorf("failed to create directory %s: %w", dir, err)
-		}
+	baseDir, err := prepareIDEProject(folder, ".vscode")
+	if err != nil {
+		return err
 	}
 
 	// Create .vscode/settings.json
@@ -59,7 +39,7 @@ func GenerateVSC(folder string) error {
   "java.format.settings.url": "https://raw.githubusercontent.com/google/styleguide/gh-pages/eclipse-java-google-style.xml",
   "java.format.settings.profile": "GoogleStyle"
 }`
-	if err := os.WriteFile(settingsPath, []byte(settingsContent), 0644); err != nil {
+	if err := writeIDEFile(settingsPath, settingsContent); err != nil {
 		return fmt.Errorf("failed to write settings.json: %w", err)
 	}
 
@@ -82,7 +62,7 @@ func GenerateVSC(folder string) error {
     }
   ]
 }`
-	if err := os.WriteFile(tasksPath, []byte(taskContent), 0644); err != nil {
+	if err := writeIDEFile(tasksPath, taskContent); err != nil {
 		return fmt.Errorf("failed to write tasks.json: %w", err)
 	}
 
@@ -100,7 +80,7 @@ func GenerateVSC(folder string) error {
     }
   ]
 }`
-	if err := os.WriteFile(launchPath, []byte(launchContent), 0644); err != nil {
+	if err := writeIDEFile(launchPath, launchContent); err != nil {
 		return fmt.Errorf("failed to write launch.json: %w", err)
 	}
 
@@ -112,7 +92,7 @@ func GenerateVSC(folder string) error {
     }
 }
 `
-	if err := os.WriteFile(mainJavaPath, []byte(mainJavaContent), 0644); err != nil {
+	if err := writeIDEFile(mainJavaPath, mainJavaContent); err != nil {
 		return fmt.Errorf("failed to write Main.java: %w", err)
 	}
 

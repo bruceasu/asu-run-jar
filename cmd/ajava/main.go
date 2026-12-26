@@ -107,7 +107,7 @@ func buildCommand(args []string) int {
 	flags := flag.NewFlagSet("ajava build", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	srcDir := flags.String("src", "src", "Java source directory (recursive)")
-	outDir := flags.String("out", "bin", "Output directory for .class/JAR/runtime app-image")
+	outDir := flags.String("out", "bin", "Output directory for JAR/runtime app-image")
 	mainClass := flags.String("main", "", "Main class FQCN; inferred when possible")
 	jarName := flags.String("jarname", "app.jar", "Runnable JAR name")
 	staticMode := flags.Bool("static", false, "Package dependencies inside a Fat JAR")
@@ -130,17 +130,30 @@ func buildCommand(args []string) int {
 		return 2
 	}
 
+	if *runtimeEnable && *skipJar && strings.TrimSpace(*inputJar) == "" {
+		fmt.Fprintln(os.Stderr, "[ERROR] -runtime requires a JAR; provide -jar or remove -nojar")
+		return 1
+	}
+
 	var jarPath, resolvedMainClass string
 	var err error
 	switch {
 	case strings.TrimSpace(*inputJar) != "":
-		jarPath = build.MustAbs(*inputJar)
+		jarPath, err = filepath.Abs(*inputJar)
+		if err != nil {
+			break
+		}
+		if err = build.ValidateJar(jarPath); err != nil {
+			err = fmt.Errorf("open input JAR %s: %w", jarPath, err)
+			break
+		}
 		resolvedMainClass = strings.TrimSpace(*mainClass)
 		build.Info("[JAR] Using existing JAR: %s", jarPath)
 	case build.DetectMavenProject():
-		jarPath, resolvedMainClass, err = build.BuildMavenProject(*mainClass, *outDir, *jarName, *skipJar, *staticMode, *expLib)
+		jarPath, resolvedMainClass, err = build.BuildMavenProject(*mainClass, *outDir, *jarName, *skipJar, *staticMode)
 	default:
-		jarPath, resolvedMainClass, err = build.BuildJavaProject(*srcDir, *outDir, *jarName, *mainClass, *skipJar, *staticMode, *expLib)
+		copyLibs := *expLib || (*runtimeEnable && !*staticMode)
+		jarPath, resolvedMainClass, err = build.BuildJavaProject(*srcDir, *outDir, *jarName, *mainClass, *skipJar, *staticMode, copyLibs)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[ERROR] %v\n", err)
@@ -150,7 +163,7 @@ func buildCommand(args []string) int {
 		return 0
 	}
 	if strings.TrimSpace(jarPath) == "" {
-		fmt.Fprintln(os.Stderr, "[ERROR] -runtime requires a JAR; provide -jar or remove -nojar")
+		fmt.Fprintln(os.Stderr, "[ERROR] -runtime requires a JAR; specify -main or provide -jar")
 		return 1
 	}
 	mainForRuntime := strings.TrimSpace(*runtimeMainClass)
@@ -235,7 +248,7 @@ func projectCommand(args []string) int {
 	var err error
 	switch kind {
 	case "maven":
-		err = ide.GenerateMaven(folder, build.FindMavenCommand)
+		err = ide.GenerateMaven(folder)
 	case "spring", "spring-boot":
 		err = ide.GenerateSpring(folder)
 	default:

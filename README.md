@@ -57,6 +57,10 @@ ajava project maven ./my-maven-app
 ajava new Tool.java
 ```
 
+IDE generation keeps existing configuration and source files and leaves the Git
+index unchanged. The Spring Boot distribution and launch scripts under
+`scripts/` are reference examples. They are separate from the Go CLI build.
+
 ## Script behavior
 
 Put ajava options before the input file; arguments after the file are passed to
@@ -79,8 +83,9 @@ For `run`, declare resources and compiler/runtime options in the entry file;
 
 JShell scripts receive application arguments in `String[] args`, retain the
 standard JShell imports, and exit after the script finishes. `--dry-run` prints
-the launch command, but preparation can still resolve dependencies, compile
-sources, and stage resources.
+the launch command. Preparation can still resolve dependencies and compile
+sources, but it does not copy resources into the script directory. Repeating a
+run reuses identical files and reports a conflict if a mapped file has changed.
 
 ## Packaging dependencies
 
@@ -96,9 +101,15 @@ java -jar bin/app.jar
 ```
 
 Keep the JAR and its `lib/` directory together when distributing an external
-dependency build. Plain source builds require `-explib` to copy dependencies;
-Maven project builds copy them automatically for ordinary JARs. Manifest
+dependency build. Plain source builds copy dependencies with `-explib` or
+`-runtime`. Maven builds copy them automatically for ordinary JARs. Manifest
 classpath entries support long lists and filenames containing spaces.
+
+Source builds package only newly compiled classes and resources. Use `-nojar`
+to keep compiled files in the `classes/` directory beside the source directory.
+For `-runtime`, choose unused runtime and app-image paths. Packaging includes
+the main JAR and its relative manifest `Class-Path` JARs. Existing runtime and
+app-image directories are never cleared.
 
 Fat JARs merge application and dependency service providers, remove obsolete
 dependency signatures, and keep the first entry for duplicate classes or

@@ -19,7 +19,7 @@ func RunJava(source string, args []string, dryRun bool, jdkSelector string) erro
 	if err != nil {
 		return fmt.Errorf("resolve Java source: %w", err)
 	}
-	directives, err := build.ReadScriptDirectives(absSource)
+	directives, err := build.ResolveScript(absSource)
 	if err != nil {
 		return err
 	}
@@ -27,11 +27,8 @@ func RunJava(source string, args []string, dryRun bool, jdkSelector string) erro
 	if selectedJDK == "" {
 		selectedJDK = directives.JDK
 	}
-	sources, err := build.ResolveScriptSources(absSource)
-	if err != nil {
-		return err
-	}
-	dependencies, cleanupDependencies, err := build.CollectScriptDependencies(absSource)
+	sources := directives.Sources
+	dependencies, cleanupDependencies, err := build.CollectScriptDependencies(sources)
 	if err != nil {
 		return err
 	}
@@ -52,9 +49,6 @@ func RunJava(source string, args []string, dryRun bool, jdkSelector string) erro
 		return err
 	}
 	workingDir := filepath.Dir(absSource)
-	if err := build.StageScriptFiles(workingDir, directives.Files); err != nil {
-		return err
-	}
 	java, effectiveJDK, err := sourceJDK(absSource, selectedJDK)
 	if err != nil {
 		return err
@@ -68,7 +62,7 @@ func RunJava(source string, args []string, dryRun bool, jdkSelector string) erro
 		commandArgs := append([]string(nil), directives.RuntimeOptions...)
 		commandArgs = append(commandArgs, "--class-path", strings.Join(classpath, string(filepath.ListSeparator)), absSource)
 		commandArgs = append(commandArgs, args...)
-		return runCommand(java, commandArgs, workingDir, dryRun)
+		return launchScript(java, commandArgs, workingDir, directives.Files, dryRun)
 	}
 
 	javac, err := toolForJDK(effectiveJDK, "javac")
@@ -85,10 +79,19 @@ func RunJava(source string, args []string, dryRun bool, jdkSelector string) erro
 	commandArgs := append([]string(nil), directives.RuntimeOptions...)
 	commandArgs = append(commandArgs, "-cp", strings.Join(classpath, string(filepath.ListSeparator)), mainClass)
 	commandArgs = append(commandArgs, args...)
-	return runCommand(java, commandArgs, workingDir, dryRun)
+	return launchScript(java, commandArgs, workingDir, directives.Files, dryRun)
 }
 
-var javaVersionPattern = regexp.MustCompile(`(?i)(?:version\s+)?"?(\d+)(?:\.(\d+))?`)
+func launchScript(program string, args []string, dir string, files []build.ScriptFile, dryRun bool) error {
+	if !dryRun {
+		if err := build.StageScriptFiles(dir, files); err != nil {
+			return err
+		}
+	}
+	return runCommand(program, args, dir, dryRun)
+}
+
+var javaVersionPattern = regexp.MustCompile(`(?im)^\s*(?:openjdk|java)\s+version\s+"?(\d+)(?:\.(\d+))?`)
 
 func javaMajorVersion(java string) (int, error) {
 	output, err := exec.Command(java, "-version").CombinedOutput()
@@ -97,7 +100,7 @@ func javaMajorVersion(java string) (int, error) {
 	}
 	matches := javaVersionPattern.FindStringSubmatch(string(output))
 	if len(matches) < 2 {
-		return 0, fmt.Errorf("could not determine Java version from %s output: %s", java, strings.TrimSpace(string(output)))
+		return 0, fmt.Errorf("could not determine Java version from %s -version", java)
 	}
 	major, err := strconv.Atoi(matches[1])
 	if err != nil {
@@ -119,7 +122,7 @@ func RunJShell(source string, args []string, dryRun bool, jdkSelector string) er
 	if err != nil {
 		return fmt.Errorf("resolve JShell script: %w", err)
 	}
-	directives, err := build.ReadScriptDirectives(absSource)
+	directives, err := build.ResolveScript(absSource)
 	if err != nil {
 		return err
 	}
@@ -127,17 +130,14 @@ func RunJShell(source string, args []string, dryRun bool, jdkSelector string) er
 	if selectedJDK == "" {
 		selectedJDK = directives.JDK
 	}
-	sources, err := build.ResolveScriptSources(absSource)
-	if err != nil {
-		return err
-	}
+	sources := directives.Sources
 	var javaSources []string
 	for _, path := range sources {
 		if strings.EqualFold(filepath.Ext(path), ".java") {
 			javaSources = append(javaSources, path)
 		}
 	}
-	dependencies, cleanupDependencies, err := build.CollectScriptDependencies(absSource)
+	dependencies, cleanupDependencies, err := build.CollectScriptDependencies(sources)
 	if err != nil {
 		return err
 	}
@@ -177,9 +177,6 @@ func RunJShell(source string, args []string, dryRun bool, jdkSelector string) er
 		return err
 	}
 	workingDir := filepath.Dir(absSource)
-	if err := build.StageScriptFiles(workingDir, directives.Files); err != nil {
-		return err
-	}
 
 	bootstrap := filepath.Join(tempRoot, "bootstrap.jsh")
 	if err := makeJShellBootstrap(bootstrap, args); err != nil {
@@ -202,7 +199,7 @@ func RunJShell(source string, args []string, dryRun bool, jdkSelector string) er
 		commandArgs = append(commandArgs, "--class-path", strings.Join(classpath, string(filepath.ListSeparator)))
 	}
 	commandArgs = append(commandArgs, "--startup", "DEFAULT", "--startup", bootstrap, absSource, exitScript)
-	return runCommand(jshell, commandArgs, workingDir, dryRun)
+	return launchScript(jshell, commandArgs, workingDir, directives.Files, dryRun)
 }
 
 func jdkHomeForExecutable(executable string) (string, bool) {

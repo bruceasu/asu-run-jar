@@ -5,11 +5,9 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"unicode"
 )
@@ -76,12 +74,6 @@ func ParseMavenDependency(value string) (MavenDependency, bool) {
 	return d, true
 }
 
-// ReadJavaDependencyDirectives reads //DEPS declarations from one Java source
-// file, resolving local paths from the current working directory.
-func ReadJavaDependencyDirectives(source string) (JavaDependencyDeclarations, error) {
-	return ReadJavaDependencyDirectivesAt(source, ".")
-}
-
 // ReadJavaDependencyDirectivesAt resolves local dependency paths relative to
 // baseDir while reading Maven coordinates from a source file.
 func ReadJavaDependencyDirectivesAt(source, baseDir string) (JavaDependencyDeclarations, error) {
@@ -111,7 +103,7 @@ func ReadJavaDependencyDirectivesAt(source, baseDir string) (JavaDependencyDecla
 				declarations.Maven = append(declarations.Maven, spec)
 				continue
 			}
-			jars, recognized, err := expandLocalJarReferenceAt(baseDir, token, true)
+			jars, recognized, err := expandLocalJarReferenceAt(baseDir, token)
 			if err != nil {
 				return JavaDependencyDeclarations{}, fmt.Errorf("%s:%d: %w", source, lineNo, err)
 			}
@@ -138,10 +130,7 @@ func CollectJavaDependencyDeclarations(sources []string) (JavaDependencyDeclarat
 		if err != nil {
 			return JavaDependencyDeclarations{}, fmt.Errorf("resolve Java source %s: %w", source, err)
 		}
-		key := filepath.Clean(absSource)
-		if runtime.GOOS == "windows" {
-			key = strings.ToLower(key)
-		}
+		key := pathKey(absSource)
 		if seenSources[key] {
 			continue
 		}
@@ -153,10 +142,7 @@ func CollectJavaDependencyDeclarations(sources []string) (JavaDependencyDeclarat
 		}
 		result.Maven = append(result.Maven, declarations.Maven...)
 		for _, jar := range declarations.Jars {
-			key := filepath.Clean(jar)
-			if runtime.GOOS == "windows" {
-				key = strings.ToLower(key)
-			}
+			key := pathKey(jar)
 			if !seenJars[key] {
 				seenJars[key] = true
 				result.Jars = append(result.Jars, jar)
@@ -218,19 +204,7 @@ func splitTokens(value string, references bool) ([]string, error) {
 	return tokens, nil
 }
 
-// ExpandLocalJarReference expands a local JAR file, a directory containing
-// JARs, or a filesystem glob. Relative paths are based on the project working
-// directory, matching dep.lib and the lib/ directory convention.
-func ExpandLocalJarReference(reference string) ([]string, bool, error) {
-	return ExpandLocalJarReferenceAt(".", reference)
-}
-
-// ExpandLocalJarReferenceAt expands a local reference relative to baseDir.
-func ExpandLocalJarReferenceAt(baseDir, reference string) ([]string, bool, error) {
-	return expandLocalJarReferenceAt(baseDir, reference, false)
-}
-
-func expandLocalJarReferenceAt(baseDir, reference string, searchPath bool) ([]string, bool, error) {
+func expandLocalJarReferenceAt(baseDir, reference string) ([]string, bool, error) {
 	reference = strings.TrimSpace(reference)
 	if reference == "" {
 		return nil, false, nil
@@ -242,17 +216,7 @@ func expandLocalJarReferenceAt(baseDir, reference string, searchPath bool) ([]st
 		}
 		reference = filepath.Join(home, reference[2:])
 	}
-	var matches []string
-	var err error
-	if searchPath {
-		matches, err = globDirectiveReference(baseDir, reference)
-	} else {
-		pattern := reference
-		if !filepath.IsAbs(pattern) {
-			pattern = filepath.Join(baseDir, pattern)
-		}
-		matches, err = filepath.Glob(pattern)
-	}
+	matches, err := globDirectiveReference(baseDir, reference)
 	if err != nil {
 		return nil, true, fmt.Errorf("invalid JAR path pattern %q: %w", reference, err)
 	}
@@ -281,22 +245,11 @@ func expandLocalJarReferenceAt(baseDir, reference string, searchPath bool) ([]st
 			jars = append(jars, absolute)
 			continue
 		}
-		err = filepath.WalkDir(match, func(path string, entry fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if !entry.IsDir() && strings.EqualFold(filepath.Ext(path), ".jar") {
-				absolute, absErr := filepath.Abs(path)
-				if absErr != nil {
-					return absErr
-				}
-				jars = append(jars, absolute)
-			}
-			return nil
-		})
+		found, err := collectJars(match)
 		if err != nil {
 			return nil, true, fmt.Errorf("scan dependency directory %s: %w", match, err)
 		}
+		jars = append(jars, found...)
 	}
 	if len(jars) == 0 {
 		return nil, true, fmt.Errorf("dependency path contains no JAR files: %s", reference)
@@ -326,8 +279,8 @@ func ResolveMavenDependenciesInDir(specs []MavenDependency, projectDir string) (
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve Maven project directory: %w", err)
 	}
-	mavenCmd, available := findAvailableMavenCommandIn(projectDir)
-	if !available {
+	mavenCmd := MavenCommandIn(projectDir)
+	if _, err := exec.LookPath(mavenCmd); mavenCmd == "mvn" && err != nil {
 		return resolveDirectMavenDependencies(specs)
 	}
 
@@ -360,16 +313,7 @@ func ResolveMavenDependenciesInDir(specs []MavenDependency, projectDir string) (
 		return nil, nil, fmt.Errorf("Maven dependency resolution failed: %v\n%s\n%s", err, out, errb)
 	}
 
-	var jars []string
-	err = filepath.WalkDir(outputDir, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if !entry.IsDir() && strings.EqualFold(filepath.Ext(path), ".jar") {
-			jars = append(jars, path)
-		}
-		return nil
-	})
+	jars, err := collectJars(outputDir)
 	if err != nil {
 		cleanup()
 		return nil, nil, fmt.Errorf("collect resolved Maven dependencies: %w", err)
@@ -398,37 +342,6 @@ func validateMavenDependencyVersions(specs []MavenDependency) error {
 		versions[key] = artifactVersion{version: spec.Version}
 	}
 	return nil
-}
-
-func findAvailableMavenCommand() (string, bool) {
-	command := FindMavenCommand()
-	if _, err := exec.LookPath(command); err == nil {
-		return command, true
-	}
-	if info, err := os.Stat(command); err == nil && !info.IsDir() {
-		absolute, absErr := filepath.Abs(command)
-		if absErr == nil {
-			return absolute, true
-		}
-		return command, true
-	}
-	return command, false
-}
-
-func findAvailableMavenCommandIn(projectDir string) (string, bool) {
-	name := "mvnw"
-	if runtime.GOOS == "windows" {
-		name = "mvnw.cmd"
-	}
-	wrapper := filepath.Join(projectDir, name)
-	if _, err := os.Stat(wrapper); err == nil {
-		return wrapper, true
-	}
-	command := "mvn"
-	if _, err := exec.LookPath(command); err == nil {
-		return command, true
-	}
-	return command, false
 }
 
 func resolveDirectMavenDependencies(specs []MavenDependency) ([]string, func(), error) {

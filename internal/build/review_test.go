@@ -2,7 +2,10 @@ package build
 
 import (
 	"archive/zip"
+	"bytes"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -217,6 +220,16 @@ func TestCopyExplibReportsFailures(t *testing.T) {
 	if err := CopyExplib(root, []string{a, b}); err == nil {
 		t.Fatal("conflicting dependency names accepted")
 	}
+	if _, err := os.Stat(filepath.Join(root, "lib", "dep.jar")); !os.IsNotExist(err) {
+		t.Fatal("conflict left a partial export")
+	}
+	writeTestFile(t, b, "a")
+	if err := CopyExplib(root, []string{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "lib", "dep.jar")); err != nil || string(data) != "a" {
+		t.Fatal("identical dependencies were not exported")
+	}
 }
 
 func TestMavenJarOutputBesideDependencySource(t *testing.T) {
@@ -245,5 +258,162 @@ func TestMavenWrapperUsesExplicitPath(t *testing.T) {
 	command := FindMavenCommand()
 	if command != "./mvnw" && command != ".\\mvnw.cmd" {
 		t.Fatalf("wrapper must have explicit path, got %q", command)
+	}
+}
+
+func TestDownloadJarPublishesOnlyCompleteArchives(t *testing.T) {
+	var jar bytes.Buffer
+	if err := zip.NewWriter(&jar).Close(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/truncated":
+			w.Header().Set("Content-Length", "1000")
+			w.Write(jar.Bytes())
+		case "/invalid":
+			io.WriteString(w, "invalid JAR")
+		case "/missing":
+			http.NotFound(w, r)
+		default:
+			w.Write(jar.Bytes())
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dep.jar")
+	writeTestFile(t, target, "previous")
+	for _, path := range []string{"/truncated", "/invalid", "/missing"} {
+		if err := downloadJar(server.URL+path, target); err == nil {
+			t.Errorf("accepted %s", path)
+		}
+		if data, err := os.ReadFile(target); err != nil || string(data) != "previous" {
+			t.Fatalf("%s changed existing artifact", path)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+			t.Fatalf("%s left temporary files: %v, %v", path, entries, err)
+		}
+	}
+	if err := downloadJar(server.URL+"/valid", target); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(target); err != nil || !bytes.Equal(data, jar.Bytes()) {
+		t.Fatal("downloaded JAR does not match")
+	}
+}
+
+func TestMavenMainClassProperties(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, tc := range []struct{ value, want string }{
+		{"${package}.App", "org.example.App"}, {"${unknown}", ""}, {"${mainClass}", ""},
+	} {
+		writeTestFile(t, "pom.xml", "<project><groupId>org.example</groupId><properties>"+
+			"<package>${project.groupId}</package><mainClass>"+tc.value+"</mainClass></properties></project>")
+		got, err := ExtractMainClassFromPom()
+		if got != tc.want || (err != nil) != (tc.want == "") {
+			t.Errorf("mainClass %s: got %q, %v", tc.value, got, err)
+		}
+	}
+}
+
+func TestRebuildExcludesRemovedClassesAndResources(t *testing.T) {
+	requireJDK(t)
+	t.Chdir(t.TempDir())
+	writeTestFile(t, "src/old.txt", "resource")
+	writeTestFile(t, "classes/keep.txt", "user file")
+	for _, fat := range []bool{false, true} {
+		writeTestFile(t, "src/Main.java", "//FILES old.txt\nclass Main { static class Old {} }")
+		if _, _, err := BuildJavaProject("src", "out", "app.jar", "", false, fat, false); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, "src/Main.java", "class Main {}")
+		jar, _, err := BuildJavaProject("src", "out", "app.jar", "", false, fat, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		z, err := zip.OpenReader(jar)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range z.File {
+			switch file.Name {
+			case "Main$Old.class", "old.txt", "keep.txt":
+				t.Errorf("fat=%v: stale JAR entry %s", fat, file.Name)
+			}
+		}
+		z.Close()
+	}
+	if b, err := os.ReadFile("classes/keep.txt"); err != nil || string(b) != "user file" {
+		t.Fatal("existing classes directory modified")
+	}
+}
+
+func TestStageScriptFilesRepeatAndConflict(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "dev.txt")
+	target := filepath.Join(root, "config.txt")
+	writeTestFile(t, source, "original")
+	files := []ScriptFile{{Source: source, Target: "config.txt"}}
+	for range 2 {
+		if err := StageScriptFiles(root, files); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, target, "edited")
+	if err := StageScriptFiles(root, files); err == nil {
+		t.Fatal("expected a resource conflict")
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "edited" {
+		t.Fatal("resource overwritten")
+	}
+}
+
+func TestRuntimeProtectsExistingOutput(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "runtime")
+	keep := filepath.Join(existing, "keep.txt")
+	writeTestFile(t, keep, "original")
+	err := BuildRuntimeAppImage("app.jar", dir, "app", "", existing, "", "", "", false)
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected output conflict, got %v", err)
+	}
+	if b, err := os.ReadFile(keep); err != nil || string(b) != "original" {
+		t.Fatal("existing runtime contents changed")
+	}
+}
+
+func TestRuntimeInputIncludesOnlyDeclaredJars(t *testing.T) {
+	dir := t.TempDir()
+	jar := filepath.Join(dir, "app.jar")
+	writeTestFile(t, filepath.Join(dir, "unrelated.txt"), "private")
+	writeTestFile(t, filepath.Join(dir, "lib", "old.jar"), "old")
+	writeTestFile(t, filepath.Join(dir, "lib", "my dep.jar"), "current")
+	var data bytes.Buffer
+	zw := zip.NewWriter(&data)
+	mf, err := zw.Create("META-INF/MANIFEST.MF")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(mf, "Main-Class: my.\r\n Main\r\nClass-Path: lib/my%20\r\n dep.jar\r\n\r\nName: other\r\nMain-Class: Wrong\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jar, data.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(dir, "input")
+	main, jars, err := prepareRuntimeInput(jar, input)
+	if err != nil || main != "my.Main" || len(jars) != 1 {
+		t.Fatalf("main=%q, dependencies=%v, err=%v", main, jars, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(input, "lib", "my dep.jar")); err != nil || string(b) != "current" {
+		t.Fatal("missing runtime dependency")
+	}
+	for _, name := range []string{"unrelated.txt", "lib/old.jar"} {
+		if _, err := os.Stat(filepath.Join(input, name)); !os.IsNotExist(err) {
+			t.Errorf("unexpected input %s, stat error %v", name, err)
+		}
 	}
 }

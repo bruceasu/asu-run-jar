@@ -20,22 +20,22 @@ function Write-TestHeader {
 
 function Write-TestSuccess {
     param([string]$Message)
-    Write-Host "✓ $Message" -ForegroundColor Green
+    Write-Host "[PASS] $Message" -ForegroundColor Green
     $global:TestsPassed++
     $global:TestResults += @{Status="PASS"; Test=$Message}
 }
 
 function Write-TestFailure {
-    param([string]$Message, [string]$Error)
-    Write-Host "✗ $Message" -ForegroundColor Red
-    Write-Host "  Error: $Error" -ForegroundColor Red
+    param([string]$Message, [string]$Reason)
+    Write-Host "[FAIL] $Message" -ForegroundColor Red
+    Write-Host "  Error: $Reason" -ForegroundColor Red
     $global:TestsFailed++
-    $global:TestResults += @{Status="FAIL"; Test=$Message; Error=$Error}
+    $global:TestResults += @{Status="FAIL"; Test=$Message; Error=$Reason}
 }
 
 function Write-TestInfo {
     param([string]$Message)
-    Write-Host "→ $Message" -ForegroundColor Yellow
+    Write-Host "[INFO] $Message" -ForegroundColor Yellow
 }
 
 # Test result summary
@@ -64,13 +64,16 @@ function Write-TestSummary {
     }
 }
 
+# Use isolated fixtures so cleanup cannot touch a developer's existing outputs.
+$workspace = Join-Path ([IO.Path]::GetTempPath()) ("ajava-tests-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $workspace | Out-Null
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     # Build the tool first
     Write-TestHeader "Building ajava"
     try {
-        Write-TestInfo "Running: go build -o ajava.exe ./cmd/ajava"
-        go build -o ajava.exe ./cmd/ajava
+        Write-TestInfo "Building ajava.exe in $workspace"
+        go build -o "$workspace\ajava.exe" ./cmd/ajava
         if ($LASTEXITCODE -ne 0) {
             throw "Build failed with exit code $LASTEXITCODE"
         }
@@ -79,6 +82,14 @@ try {
         Write-TestFailure "Tool build" $_.Exception.Message
         exit 1
     }
+
+    foreach ($project in "simple-standalone", "maven-test") {
+        $dest = New-Item -ItemType Directory -Path "$workspace\examples\$project" -Force
+        Copy-Item -LiteralPath "examples\$project\src" -Destination $dest.FullName -Recurse
+    }
+    Copy-Item -LiteralPath "examples\simple-standalone\dep.lib" -Destination "$workspace\examples\simple-standalone"
+    Copy-Item -LiteralPath "examples\maven-test\pom.xml" -Destination "$workspace\examples\maven-test"
+    Set-Location -LiteralPath $workspace
 
     # Test 1: Simple standalone Java project
     Write-TestHeader "Test 1: Simple Standalone Java Project"
@@ -103,7 +114,7 @@ try {
         
         Write-TestInfo "Testing JAR execution"
         $output = java -jar bin\app.jar 2>&1 | Out-String
-        if ($output -notmatch "Hello") {
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch "Hello") {
             throw "JAR execution did not produce expected output"
         }
         
@@ -136,7 +147,7 @@ try {
         
         Write-TestInfo "Testing Fat JAR execution"
         $output = java -jar bin\app.jar 2>&1 | Out-String
-        if ($output -notmatch "Hello") {
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch "Hello") {
             throw "Fat JAR execution failed"
         }
         
@@ -173,7 +184,7 @@ try {
         
         Write-TestInfo "Testing JAR with external dependencies"
         $output = java -jar bin\app.jar 2>&1 | Out-String
-        if ($output -notmatch "Hello") {
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch "Hello") {
             throw "JAR execution failed"
         }
         
@@ -206,7 +217,7 @@ try {
         
         Write-TestInfo "Testing Maven JAR execution"
         $output = java -jar bin\app.jar 2>&1 | Out-String
-        if ($output -notmatch "Maven") {
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch "Test Complete") {
             throw "Maven JAR execution failed"
         }
         
@@ -239,7 +250,7 @@ try {
         
         Write-TestInfo "Testing Maven Fat JAR execution"
         $output = java -jar bin\app.jar 2>&1 | Out-String
-        if ($output -notmatch "Maven") {
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch "Test Complete") {
             throw "Maven Fat JAR execution failed"
         }
         
@@ -276,7 +287,7 @@ try {
         
         Write-TestInfo "Testing Maven JAR with external dependencies"
         $output = java -jar bin\app.jar 2>&1 | Out-String
-        if ($output -notmatch "Maven") {
+        if ($LASTEXITCODE -ne 0 -or $output -notmatch "Test Complete") {
             throw "Maven JAR execution failed"
         }
         
@@ -297,7 +308,7 @@ try {
         Remove-Item -Path "bin" -Recurse -Force -ErrorAction SilentlyContinue
         ..\..\ajava.exe build -main com.example.Main
         
-        if (-not (Test-Path "bin\app.jar")) {
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path "bin\app.jar")) {
             throw "Initial JAR not created"
         }
         
@@ -306,7 +317,7 @@ try {
         
         # The tool should recognize the JAR and not fail
         if ($LASTEXITCODE -ne 0) {
-            Write-TestInfo "Expected behavior: tool accepts existing JAR"
+            throw "Existing JAR rejected: $output"
         }
         
         Pop-Location
@@ -323,7 +334,7 @@ try {
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
         
         Write-TestInfo "Generating VS Code project"
-        .\ajava.exe new vsc $tempDir
+        .\ajava.exe ide vsc $tempDir
         
         if ($LASTEXITCODE -ne 0) {
             throw "VS Code project generation failed"
@@ -351,7 +362,7 @@ try {
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
         
         Write-TestInfo "Generating Eclipse project"
-        .\ajava.exe new eclipse $tempDir
+        .\ajava.exe ide eclipse $tempDir
         
         if ($LASTEXITCODE -ne 0) {
             throw "Eclipse project generation failed"
@@ -379,7 +390,7 @@ try {
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
         
         Write-TestInfo "Generating IntelliJ IDEA project"
-        .\ajava.exe new idea $tempDir
+        .\ajava.exe ide idea $tempDir
         
         if ($LASTEXITCODE -ne 0) {
             throw "IntelliJ IDEA project generation failed"
@@ -403,7 +414,7 @@ try {
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
         
         Write-TestInfo "Generating Maven project"
-        .\ajava.exe new maven $tempDir
+        "" | .\ajava.exe project maven $tempDir
         
         if ($LASTEXITCODE -ne 0) {
             throw "Maven project generation failed"
@@ -427,7 +438,7 @@ try {
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
         
         Write-TestInfo "Generating Spring Boot project"
-        .\ajava.exe new spring $tempDir
+        "" | .\ajava.exe project spring $tempDir
         
         if ($LASTEXITCODE -ne 0) {
             throw "Spring Boot project generation failed"
@@ -533,5 +544,9 @@ try {
     Write-TestSummary
 } finally {
     Pop-Location
+    $resolved = (Resolve-Path -LiteralPath $workspace).Path
+    if ($resolved -eq $workspace -and (Split-Path -Leaf $resolved) -match '^ajava-tests-[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
 }
 

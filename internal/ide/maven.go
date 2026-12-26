@@ -11,7 +11,7 @@ import (
 	"github.com/bruceasu/asu-run-jar/internal/build"
 )
 
-func GenerateMaven(folder string, findMavenCommand func() string) error {
+func GenerateMaven(folder string) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("failed to get current directory: %w", err)
@@ -96,7 +96,7 @@ func GenerateMaven(folder string, findMavenCommand func() string) error {
 		return fmt.Errorf("target directory %s already exists", generatedPath)
 	}
 
-	mvnCmd := findMavenCommand()
+	mvnCmd := build.MavenCommandIn(targetParent)
 	build.Info("[MAVEN] Generating project using %s", mvnCmd)
 	args := []string{
 		"archetype:generate",

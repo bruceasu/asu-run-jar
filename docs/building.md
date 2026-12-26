@@ -90,7 +90,7 @@ ajava build -main com.example.Main
 [`running.md`](running.md)。
 
 ```bash
-ajava run --jdk 17 tools/report.java --format csv
+ajava run --jdk 17 tools/Report.java --format csv
 ajava run console.jsh
 ajava run app.jar --input data.csv
 ajava new Tool.java
@@ -152,7 +152,7 @@ IDE 配置通过 `ide` 子命令生成；Maven 和 Spring 项目使用 `project`
 `export jdk` 的配置档为 `cli`、`http`、`db` 和 `full`。`build -runtime`
 仍然负责把应用打包成带专属运行时的 app-image。
 
-**注意**：所有 IDE 项目生成都会自动：
+生成 IDE 项目时会保留已有源码和配置文件，也不会自动执行 `git add`。工具会执行以下操作。
 - 初始化 Git 仓库（如果尚未初始化）
 - 创建 `.gitignore` 文件（排除 IDE 配置、编译输出等）
 - 创建基本的目录结构
@@ -161,7 +161,7 @@ IDE 配置通过 `ide` 子命令生成；Maven 和 Spring 项目使用 `project`
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `-src` | `src` | Java 源码目录（递归扫描） |
-| `-out` | `bin` | 输出目录（.class/JAR/runtime app-image） |
+| `-out` | `bin` | 输出目录（JAR/runtime app-image） |
 | `-main` | 自动推断 | 主类全限定名（如 `com.example.Main`） |
 | `-jarname` | `app.jar` | 可运行 JAR 文件名 |
 | `-nojar` | `false` | 不创建 JAR（此时不能生成 runtime app-image） |
@@ -177,10 +177,15 @@ IDE 配置通过 `ide` 子命令生成；Maven 和 Spring 项目使用 `project`
 |------|--------|------|
 | `-jar` | 空 | 使用现有 JAR 文件（跳过 javac/jar 阶段） |
 
+普通源码项目打包时使用全新的临时编译目录，避免旧 class 进入 JAR。只编译时（例如 `-nojar`），class 文件保留在源码目录旁边的 `classes/` 中。
+
 #### Runtime app-image 参数（jlink + jpackage）
+
+请使用同一 JDK 的工具。模块分析使用 `jdeps` 自身的版本。普通源码项目打包运行时时会自动复制外部依赖。打包输入仅包括主 JAR 和 manifest 中 `Class-Path` 指定的相对 JAR 文件。已有的运行时目录和目标应用目录会保留，重新打包时请选择新的输出路径。
+
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `-runtime` | `false` | 生成精简运行时 app-image（需要 JDK 25） |
+| `-runtime` | `false` | 通过 `jdeps`、`jlink` 和 `jpackage` 生成 app-image |
 | `-runtime-app-name` | JAR 文件名 | jpackage 使用的应用名称 |
 | `-runtime-main-class` | 自动推断 | jpackage 启动主类；默认使用构建主类或 JAR manifest |
 | `-runtime-image-dir` | `<out>/runtime` | `jlink` 运行时输出目录 |
@@ -203,7 +208,6 @@ src/
 ajava build
 # 产物
 bin/
-  com/example/Main.class
   app.jar
 ```
 
@@ -339,7 +343,7 @@ ajava ide idea
 # .idea/                   # IDEA 配置目录
 #   modules.xml
 #   misc.xml
-# my-idea-project.iml      # IDEA 模块文件
+#   JavaProject.iml      # IDEA 模块文件
 # src/                     # 源码目录
 # bin/                     # 输出目录
 # .gitignore
@@ -420,7 +424,7 @@ ajava build -main com.example.Main
 
 # 自动执行：
 # 1. 检测 pom.xml
-# 2. 运行 mvn compile -DskipTests
+# 2. 运行 mvn clean compile -DskipTests
 # 3. 从 target/classes 打包 JAR
 # 产物：bin/app.jar（不包含依赖，但包含 META-INF/dependencies.lib）
 ```
@@ -432,7 +436,7 @@ cd my-maven-project
 ajava build -main com.example.Main -explib
 
 # 自动执行：
-# 1. mvn compile -DskipTests
+# 1. mvn clean compile -DskipTests
 # 2. mvn dependency:copy-dependencies（复制到 target/lib）
 # 3. 将依赖复制到 bin/lib/
 # 4. 打包 JAR（MANIFEST.MF 包含 Class-Path）
@@ -446,7 +450,7 @@ cd my-maven-project
 ajava build -main com.example.Main -static
 
 # 自动执行：
-# 1. mvn compile -DskipTests
+# 1. mvn clean compile -DskipTests
 # 2. mvn dependency:copy-dependencies
 # 3. 合并所有依赖到单个 JAR
 # 产物：bin/app.jar（包含所有依赖）
@@ -505,7 +509,7 @@ ajava build -main com.example.Main
 ```
 
 执行流程：
-- `mvn compile -DskipTests` - 编译项目
+- `mvn clean compile -DskipTests` - 编译项目
 - `mvn dependency:copy-dependencies` - 复制依赖到 target/lib
 - 复制依赖到 bin/lib（与 JAR 同目录）
 - 从 `target/classes` 打包 JAR，MANIFEST.MF 包含 `Class-Path: lib/*.jar`
@@ -531,7 +535,7 @@ ajava build -main com.example.Main -static
 ```
 
 执行流程：
-- `mvn compile -DskipTests` - 编译项目
+- `mvn clean compile -DskipTests` - 编译项目
 - `mvn dependency:copy-dependencies` - 复制依赖到 target/lib
 - 合并所有依赖到单个 JAR（类似 Maven Shade Plugin）
 - 自动合并 `META-INF/services/` 文件（SPI 支持）
@@ -581,7 +585,7 @@ ajava build -static  # 无需 -main 参数
 
 | 功能 | 标准 Maven | ajava |
 |------|-----------|----------------|
-| 编译 | `mvn compile` | 自动调用 `mvn compile -DskipTests` |
+| 编译 | `mvn compile` | 自动调用 `mvn clean compile -DskipTests` |
 | 打包 | `mvn package` | 自动打包到 `bin/` |
 | Fat JAR | 需要配置 Shade Plugin | 使用 `-static` 参数 |
 | 依赖导出 | 需要配置 Dependency Plugin | 自动复制到 `bin/lib/` |
@@ -829,7 +833,7 @@ single-file template with CLI, JDBC, JSON, and HTTP Client examples. See
 [`running.md`](running.md) for the full syntax and directive behavior.
 
 ```bash
-ajava run --jdk 17 tools/report.java --format csv
+ajava run --jdk 17 tools/Report.java --format csv
 ajava run console.jsh
 ajava run app.jar --input data.csv
 ajava new Tool.java
@@ -893,7 +897,7 @@ templates use `project`.
 `export jdk` profiles are `cli`, `http`, `db`, and `full`. `build -runtime`
 continues to package an application app-image with its own runtime.
 
-**Note**: All IDE project generation will automatically:
+IDE generation preserves existing source and configuration files and leaves the Git index unchanged. It performs the following setup.
 - Initialize Git repository (if not already initialized)
 - Create `.gitignore` file (excluding IDE configs, build outputs, etc.)
 - Create basic directory structure
@@ -902,7 +906,7 @@ continues to package an application app-image with its own runtime.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-src` | `src` | Java source directory (recursive scan) |
-| `-out` | `bin` | Output directory (.class/JAR/runtime app-image) |
+| `-out` | `bin` | Output directory (JAR/runtime app-image) |
 | `-main` | Auto-inferred | Main class FQCN (e.g. `com.example.Main`) |
 | `-jarname` | `app.jar` | Runnable JAR file name |
 | `-nojar` | `false` | Do not create JAR (runtime packaging requires a JAR) |
@@ -918,10 +922,15 @@ continues to package an application app-image with its own runtime.
 |------|---------|-------------|
 | `-jar` | Empty | Use existing JAR file (skip javac/jar phase) |
 
+Plain source builds use a fresh compilation directory for each JAR. Compile-only builds such as `-nojar` keep class files in `classes/` beside the source directory.
+
 #### Runtime Packaging Arguments (jlink + jpackage)
+
+Use tools from the same JDK. Module analysis uses the version reported by `jdeps`. Plain source builds automatically copy external dependencies for runtime packaging. Only the main JAR and relative JAR files on its manifest `Class-Path` are staged. Choose unused paths for the runtime and the application image. Existing directories at either path are preserved.
+
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-runtime` | `false` | Package runtime app-image (JDK 25) |
+| `-runtime` | `false` | Package an app-image with `jdeps`, `jlink` and `jpackage` |
 | `-runtime-app-name` | JAR file name | App name passed to `jpackage --name` |
 | `-runtime-main-class` | Auto-detected | Main class for jpackage; defaults to the build main class or JAR manifest |
 | `-runtime-image-dir` | `<out>/runtime` | Output dir for `jlink` runtime image |
@@ -945,7 +954,6 @@ src/
 ajava build
 # Output
 bin/
-  com/example/Main.class
   app.jar
 ```
 
@@ -1081,7 +1089,7 @@ ajava ide idea
 # .idea/                   # IDEA configuration directory
 #   modules.xml
 #   misc.xml
-# my-idea-project.iml      # IDEA module file
+#   JavaProject.iml      # IDEA module file
 # src/                     # Source directory
 # bin/                     # Output directory
 # .gitignore
@@ -1162,7 +1170,7 @@ ajava build -main com.example.Main
 
 # Automatically executes:
 # 1. Detect pom.xml
-# 2. Run mvn compile -DskipTests
+# 2. Run mvn clean compile -DskipTests
 # 3. Package JAR from target/classes
 # Output: bin/app.jar + bin/lib/*.jar
 ```
@@ -1174,7 +1182,7 @@ cd my-maven-project
 ajava build -main com.example.Main -explib
 
 # Automatically executes:
-# 1. mvn compile -DskipTests
+# 1. mvn clean compile -DskipTests
 # 2. mvn dependency:copy-dependencies (to target/lib)
 # 3. Copy dependencies to bin/lib/
 # 4. Package JAR (MANIFEST.MF contains Class-Path)
@@ -1188,7 +1196,7 @@ cd my-maven-project
 ajava build -main com.example.Main -static
 
 # Automatically executes:
-# 1. mvn compile -DskipTests
+# 1. mvn clean compile -DskipTests
 # 2. mvn dependency:copy-dependencies
 # 3. Merge all dependencies into single JAR
 # Output: bin/app.jar (includes all dependencies)
@@ -1247,7 +1255,7 @@ ajava build -main com.example.Main
 ```
 
 Execution flow:
-- `mvn compile -DskipTests` - Compile project
+- `mvn clean compile -DskipTests` - Compile project
 - `mvn dependency:copy-dependencies` - Copy dependencies to target/lib
 - Copy dependencies to bin/lib (same directory as JAR)
 - Package JAR from `target/classes`, MANIFEST.MF includes `Class-Path: lib/*.jar`
@@ -1273,7 +1281,7 @@ ajava build -main com.example.Main -static
 ```
 
 Execution flow:
-- `mvn compile -DskipTests` - Compile project
+- `mvn clean compile -DskipTests` - Compile project
 - `mvn dependency:copy-dependencies` - Copy dependencies to target/lib
 - Merge all dependencies into single JAR (similar to Maven Shade Plugin)
 - Automatically merge `META-INF/services/` files (SPI support)
@@ -1323,7 +1331,7 @@ ajava build -static  # No -main flag needed
 
 | Feature | Standard Maven | ajava |
 |---------|---------------|----------------|
-| Compile | `mvn compile` | Auto-runs `mvn compile -DskipTests` |
+| Compile | `mvn compile` | Auto-runs `mvn clean compile -DskipTests` |
 | Package | `mvn package` | Auto-packages to `bin/` |
 | Fat JAR | Requires Shade Plugin config | Use `-static` flag |
 | Export Dependencies | Requires Dependency Plugin config | Auto-copies to `bin/lib/` |

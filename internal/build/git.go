@@ -23,9 +23,6 @@ func EnsureGitSetup(baseDir string) error {
 		return nil
 	}
 	if isInsideGitWorkTree(baseDir) {
-		if err := gitAddPath(baseDir); err != nil {
-			return err
-		}
 		return nil
 	}
 	if _, err := os.Stat(filepath.Join(baseDir, ".git")); err == nil {
@@ -45,34 +42,6 @@ func isInsideGitWorkTree(path string) bool {
 		return false
 	}
 	return strings.TrimSpace(out) == "true"
-}
-
-func gitTopLevel(path string) (string, error) {
-	out, errb, err := RunCommandDir(path, "git", "rev-parse", "--show-toplevel")
-	if err != nil {
-		return "", fmt.Errorf("git rev-parse failed: %v\n%s\n%s", err, out, errb)
-	}
-	return strings.TrimSpace(out), nil
-}
-
-func gitAddPath(path string) error {
-	root, err := gitTopLevel(path)
-	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return err
-	}
-	if rel == "." {
-		return nil
-	}
-	out, errb, err := RunCommandDir(root, "git", "add", rel)
-	if err != nil {
-		return fmt.Errorf("git add failed: %v\n%s\n%s", err, out, errb)
-	}
-	Info("[GIT] Added %s to repository", rel)
-	return nil
 }
 
 func ensureGitIgnore(baseDir string) error {

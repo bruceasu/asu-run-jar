@@ -1,13 +1,12 @@
 package build
 
 import (
-	"bytes"
+	"crypto/sha256"
 	"fmt"
-	"io/fs"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 )
 
 // ExportDependencies resolves project dependencies and copies them to outputDir.
@@ -20,11 +19,15 @@ func ExportDependencies(sourceDir, outputDir string) error {
 		return MavenCopyDependenciesTo(absOutput)
 	}
 
-	sources, err := collectProjectSources(sourceDir)
+	roots, err := CollectJavaFiles(sourceDir)
 	if err != nil {
 		return err
 	}
-	dependencies, cleanup, err := CollectDeps(sources)
+	project, err := resolveSources(roots, true)
+	if err != nil {
+		return err
+	}
+	dependencies, cleanup, err := CollectDeps(project.Sources)
 	if err != nil {
 		return err
 	}
@@ -34,50 +37,100 @@ func ExportDependencies(sourceDir, outputDir string) error {
 	if len(dependencies) == 0 {
 		return fmt.Errorf("no dependencies found to export")
 	}
-	if err := os.MkdirAll(absOutput, 0o755); err != nil {
-		return fmt.Errorf("create dependency output directory: %w", err)
-	}
-	written := make(map[string][]byte, len(dependencies))
-	for _, dependency := range dependencies {
-		data, err := os.ReadFile(dependency)
-		if err != nil {
-			return fmt.Errorf("read dependency %s: %w", dependency, err)
-		}
-		name := filepath.Base(dependency)
-		if prior, ok := written[name]; ok {
-			if !bytes.Equal(prior, data) {
+	return copyDependencies(absOutput, dependencies)
+}
+
+func CopyExplib(outDir string, deps []string) error {
+	return copyDependencies(filepath.Join(outDir, "lib"), deps)
+}
+
+func copyDependencies(dir string, dependencies []string) error {
+	// Check collisions before writing, even when the destination is also a source.
+	seen := make(map[string]string)
+	var unique []string
+	for _, source := range dependencies {
+		name := filepath.Base(source)
+		key := pathKey(name)
+		if previous, ok := seen[key]; ok {
+			if SamePath(previous, source) {
+				continue
+			}
+			a, err := fileDigest(previous)
+			if err != nil {
+				return err
+			}
+			b, err := fileDigest(source)
+			if err != nil {
+				return err
+			}
+			if a != b {
 				return fmt.Errorf("dependencies with different contents share output name %q", name)
 			}
 			continue
 		}
-		written[name] = data
-		if err := os.WriteFile(filepath.Join(absOutput, name), data, 0o644); err != nil {
-			return fmt.Errorf("write dependency %s: %w", name, err)
+		seen[key] = source
+		unique = append(unique, source)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create dependency output directory: %w", err)
+	}
+	for _, source := range unique {
+		target := filepath.Join(dir, filepath.Base(source))
+		if SamePath(source, target) {
+			continue
+		}
+		if err := copyFile(source, target); err != nil {
+			return fmt.Errorf("copy dependency %s: %w", source, err)
 		}
 	}
-	Ok("Exported %d dependencies to %s", len(written), absOutput)
+	Ok("Exported %d dependencies to %s", len(unique), dir)
 	return nil
 }
 
-func collectProjectSources(sourceDir string) ([]string, error) {
-	sources, err := CollectJavaFiles(sourceDir)
+func fileDigest(path string) ([sha256.Size]byte, error) {
+	var digest [sha256.Size]byte
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return digest, err
 	}
-	seen := make(map[string]bool)
-	for index := 0; index < len(sources); index++ {
-		key := filepath.Clean(sources[index])
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		directives, err := ReadScriptDirectives(sources[index])
-		if err != nil {
-			return nil, err
-		}
-		sources = append(sources, directives.Sources...)
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return digest, err
 	}
-	return uniquePaths(sources), nil
+	h.Sum(digest[:0])
+	return digest, nil
+}
+
+func copyFile(source, target string) error {
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := stageFile(filepath.Dir(target), in)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	return os.Rename(tmp, target)
+}
+
+// Write beside the destination so only complete files are published by rename.
+func stageFile(dir string, src io.Reader) (string, error) {
+	out, err := os.CreateTemp(dir, ".ajava-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	_, err = io.Copy(out, src)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(out.Name())
+		return "", err
+	}
+	return out.Name(), nil
 }
 
 // MavenCopyDependenciesTo resolves Maven's runtime dependency graph into dir.
@@ -99,18 +152,10 @@ func MavenCopyDependenciesTo(dir string) error {
 	if err != nil {
 		return fmt.Errorf("Maven copy dependencies failed: %v\n%s\n%s", err, out, errb)
 	}
-	var count int
-	if err := filepath.WalkDir(absolute, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if !entry.IsDir() && strings.EqualFold(filepath.Ext(path), ".jar") {
-			count++
-		}
-		return nil
-	}); err != nil {
+	jars, err := collectJars(absolute)
+	if err != nil {
 		return fmt.Errorf("count exported Maven dependencies: %w", err)
 	}
-	Ok("Exported %d Maven dependencies to %s", count, absolute)
+	Ok("Exported %d Maven dependencies to %s", len(jars), absolute)
 	return nil
 }

@@ -22,10 +22,11 @@ func TestDirectiveSearchPath(t *testing.T) {
 	main := filepath.Join(local, "Main.java")
 	writeTestFile(t, main, "//SOURCES \"Helper.java\" <Nested.java> <Helper.java>\n//DEPS \"lib.jar\" <lib.jar>\nclass Main {}")
 
-	sources, err := ResolveScriptSources(main)
+	script, err := ResolveScript(main)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sources := script.Sources
 	wantSources := []string{main, filepath.Join(first, "Helper.java"), filepath.Join(local, "Helper.java"), filepath.Join(second, "Nested.java")}
 	if !reflect.DeepEqual(sources, wantSources) {
 		t.Fatalf("sources = %v, want %v", sources, wantSources)
@@ -50,14 +51,14 @@ func TestDirectiveSearchPathMissingAndGlobs(t *testing.T) {
 	writeTestFile(t, filepath.Join(search, "libs", "one.jar"), "jar")
 	main := filepath.Join(local, "Main.java")
 	writeTestFile(t, main, "//SOURCES \"with space.java\"\n//DEPS libs/*.jar\nclass Main {}")
-	if _, err := ResolveScriptSources(main); err != nil {
+	if _, err := ResolveScript(main); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := CollectJavaDependencyDeclarations([]string{main}); err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, main, "//SOURCES <only.java>\nclass Main {}")
-	if _, err := ResolveScriptSources(main); err == nil || !strings.Contains(err.Error(), "source not found") {
+	if _, err := ResolveScript(main); err == nil || !strings.Contains(err.Error(), "source not found") {
 		t.Fatalf("expected missing source error, got %v", err)
 	}
 	writeTestFile(t, main, "//DEPS <missing.jar>\nclass Main {}")

@@ -54,29 +54,6 @@ func InferMainFromSingle(srcRoot, onlyFile string) (string, error) {
 	return class, nil
 }
 
-func findJavaSourceForClass(javaFiles []string, className string) string {
-	className = strings.TrimSpace(className)
-	if className == "" {
-		return ""
-	}
-	if i := strings.IndexByte(className, '$'); i >= 0 {
-		className = className[:i]
-	}
-	for _, source := range javaFiles {
-		baseName := strings.TrimSuffix(filepath.Base(source), filepath.Ext(source))
-		qualifiedName := baseName
-		if data, err := os.ReadFile(source); err == nil {
-			if match := pkgRe.FindSubmatch(data); len(match) == 2 {
-				qualifiedName = string(match[1]) + "." + baseName
-			}
-		}
-		if qualifiedName == className {
-			return source
-		}
-	}
-	return ""
-}
-
 // JavacCompile 编译 Java 源文件
 func JavacCompile(javaFiles []string, out string, deps []string) error {
 	return JavacCompileWithOptions(javaFiles, out, deps, nil)
@@ -132,38 +109,23 @@ func BuildJavaProject(
 	skipJar, staticMode, expLib bool,
 ) (jarPath, mainClass string, err error) {
 	// 收集源码
-	javaFiles, err := CollectJavaFiles(srcDir)
+	roots, err := CollectJavaFiles(srcDir)
 	if err != nil {
 		return "", "", err
 	}
-	if len(javaFiles) == 0 {
+	if len(roots) == 0 {
 		return "", "", fmt.Errorf("no .java files under %q", srcDir)
 	}
-	rootJavaFiles := append([]string(nil), javaFiles...)
-	var scriptFiles []ScriptFile
-	var compileOptions []string
-	seenSources := map[string]bool{}
-	for index := 0; index < len(javaFiles); index++ {
-		source := javaFiles[index]
-		key := filepath.Clean(source)
-		if seenSources[key] {
-			continue
-		}
-		seenSources[key] = true
-		directives, err := ReadScriptDirectives(source)
-		if err != nil {
-			return "", "", err
-		}
-		javaFiles = append(javaFiles, directives.Sources...)
-		scriptFiles = append(scriptFiles, directives.Files...)
-		compileOptions = append(compileOptions, directives.CompileOptions...)
+	project, err := resolveSources(roots, true)
+	if err != nil {
+		return "", "", err
 	}
-	javaFiles = uniquePaths(javaFiles)
+	javaFiles := project.Sources
 	// 推断/获取主类
 	mainClass = strings.TrimSpace(mainFQCN)
 	if mainClass == "" {
-		if len(rootJavaFiles) == 1 {
-			mc, err := InferMainFromSingle(srcDir, rootJavaFiles[0])
+		if len(roots) == 1 {
+			mc, err := InferMainFromSingle(srcDir, roots[0])
 			if err != nil {
 				return "", "", fmt.Errorf("failed to infer main class: %w", err)
 			}
@@ -187,21 +149,29 @@ func BuildJavaProject(
 	}
 
 	classesDir := filepath.Join(filepath.Dir(srcDir), "classes")
-	if err := os.MkdirAll(classesDir, 0755); err != nil {
+	packageJar := !skipJar && mainClass != ""
+	if packageJar {
+		// Never compile against or package leftover classes from a previous build.
+		classesDir, err = os.MkdirTemp("", "ajava-classes-")
+		if err != nil {
+			return "", "", fmt.Errorf("create temporary classes directory: %w", err)
+		}
+		defer os.RemoveAll(classesDir)
+	} else if err := os.MkdirAll(classesDir, 0o755); err != nil {
 		return "", "", fmt.Errorf("create classes directory: %w", err)
 	}
 
 	// 编译
-	if err := JavacCompileWithOptions(javaFiles, classesDir, deps, compileOptions); err != nil {
+	if err := JavacCompileWithOptions(javaFiles, classesDir, deps, project.CompileOptions); err != nil {
 		return "", "", err
 	}
-	if err := CopyScriptFiles(classesDir, scriptFiles); err != nil {
+	if err := CopyScriptFiles(classesDir, project.Files); err != nil {
 		return "", "", err
 	}
 	Ok("Compiled %d source file(s) to %s", len(javaFiles), classesDir)
 
 	// 打 JAR（可选）
-	if !skipJar && mainClass != "" {
+	if packageJar {
 		jarPath = filepath.Join(outDir, jarName)
 		if err := BuildJar(jarPath, classesDir, mainClass, staticMode, deps); err != nil {
 			return "", "", err
@@ -226,21 +196,35 @@ func BuildJavaProject(
 	return jarPath, mainClass, nil
 }
 
-// CollectDeps 收集依赖：lib/**/*.jar + dep.lib
-func CollectDeps(javaFiles []string) ([]string, func(), error) {
-	var deps []string
-	var mavenSpecs []MavenDependency
-
-	// 1. lib/**/*.jar
-	filepath.WalkDir("lib", func(p string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".jar") {
-			abs, _ := filepath.Abs(p)
-			deps = append(deps, abs)
+func collectJars(dir string) ([]string, error) {
+	var jars []string
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if path == dir && os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if !entry.IsDir() && strings.EqualFold(filepath.Ext(path), ".jar") {
+			absolute, err := filepath.Abs(path)
+			if err != nil {
+				return err
+			}
+			jars = append(jars, absolute)
 		}
 		return nil
 	})
+	return jars, err
+}
 
-	// 2. dep.lib
+// CollectDeps 收集依赖：lib/**/*.jar + dep.lib
+func CollectDeps(javaFiles []string) ([]string, func(), error) {
+	deps, err := collectJars("lib")
+	if err != nil {
+		return nil, nil, fmt.Errorf("scan lib: %w", err)
+	}
+	var mavenSpecs []MavenDependency
+
 	depFile := "dep.lib"
 	if b, err := os.ReadFile(depFile); err == nil {
 		scanner := bufio.NewScanner(bytes.NewReader(b))
@@ -282,6 +266,8 @@ func CollectDeps(javaFiles []string) ([]string, func(), error) {
 		if err := scanner.Err(); err != nil {
 			return nil, nil, fmt.Errorf("read dep.lib: %w", err)
 		}
+	} else if !os.IsNotExist(err) {
+		return nil, nil, fmt.Errorf("read dep.lib: %w", err)
 	}
 
 	declarations, err := CollectJavaDependencyDeclarations(javaFiles)
@@ -304,24 +290,18 @@ func CollectDeps(javaFiles []string) ([]string, func(), error) {
 	return deps, cleanup, nil
 }
 
-// CollectScriptDependencies resolves //DEPS declarations from the script and
-// its recursively included sources. Local paths are relative to each declaring
-// source; Maven resolution uses the main script directory.
-func CollectScriptDependencies(source string) ([]string, func(), error) {
-	absSource, err := filepath.Abs(source)
-	if err != nil {
-		return nil, nil, fmt.Errorf("resolve script path: %w", err)
-	}
-	sources, err := ResolveScriptSources(absSource)
-	if err != nil {
-		return nil, nil, err
+// CollectScriptDependencies resolves dependencies from an already expanded
+// source graph. Maven runs in the entry script's directory.
+func CollectScriptDependencies(sources []string) ([]string, func(), error) {
+	if len(sources) == 0 {
+		return nil, nil, fmt.Errorf("missing entry script")
 	}
 	declarations, err := CollectJavaDependencyDeclarations(sources)
 	if err != nil {
 		return nil, nil, err
 	}
 	deps := append([]string(nil), declarations.Jars...)
-	resolved, cleanup, err := ResolveMavenDependenciesInDir(declarations.Maven, filepath.Dir(absSource))
+	resolved, cleanup, err := ResolveMavenDependenciesInDir(declarations.Maven, filepath.Dir(sources[0]))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -384,10 +364,54 @@ func BuildJar(jarPath, classesDir, mainClass string, staticMode bool, deps []str
 	return nil
 }
 
+// ValidateJar checks the ZIP directory without requiring an executable manifest.
+func ValidateJar(path string) error {
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		return err
+	}
+	return archive.Close()
+}
+
+// ReadManifest reads only the main section, unfolding continued attributes.
+func ReadManifest(file *zip.File) (mainClass, classPath string, err error) {
+	rc, err := file.Open()
+	if err != nil {
+		return "", "", fmt.Errorf("read JAR manifest: %w", err)
+	}
+	defer rc.Close()
+	scanner := bufio.NewScanner(rc)
+	var current *strings.Builder
+	var main, cp strings.Builder
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			break
+		}
+		if strings.HasPrefix(line, " ") {
+			if current != nil {
+				current.WriteString(line[1:])
+			}
+			continue
+		}
+		key, value, _ := strings.Cut(line, ":")
+		switch strings.ToLower(key) {
+		case "main-class":
+			current = &main
+		case "class-path":
+			current = &cp
+		default:
+			current = nil
+			continue
+		}
+		current.Reset()
+		current.WriteString(strings.TrimPrefix(value, " "))
+	}
+	return strings.TrimSpace(main.String()), strings.TrimSpace(cp.String()), scanner.Err()
+}
+
 // WriteManifest 写入 MANIFEST.MF 文件
 func WriteManifest(path, mainClass string, deps []string, staticMode bool) error {
-	//fmt.Println("Deps: ")
-	//fmt.Println(deps)
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "Manifest-Version: 1.0\r\n")
 	fmt.Fprintf(&buf, "Main-Class: %s\r\n", mainClass)
@@ -406,7 +430,6 @@ func WriteManifest(path, mainClass string, deps []string, staticMode bool) error
 	}
 
 	buf.WriteString("\r\n") // manifest 结束必须有空行
-	//fmt.Printf("[INFO] Generated MANIFEST.MF(%s):\n%s\n", path, buf.String())
 	return os.WriteFile(path, buf.Bytes(), 0644)
 }
 
@@ -545,41 +568,5 @@ func mergeJar(path string, zw *zip.Writer, services map[string][]string, seen ma
 			return closeErr
 		}
 	}
-	return nil
-}
-
-// CopyExplib copies dependencies beside the output JAR and reports failures.
-func CopyExplib(outDir string, deps []string) error {
-	libDir := filepath.Join(outDir, "lib")
-	if err := os.MkdirAll(libDir, 0o755); err != nil {
-		return fmt.Errorf("create dependency directory: %w", err)
-	}
-	written := make(map[string][]byte)
-	for _, dependency := range deps {
-		data, err := os.ReadFile(dependency)
-		if err != nil {
-			return fmt.Errorf("read dependency %s: %w", dependency, err)
-		}
-		name := filepath.Base(dependency)
-		key := name
-		if runtime.GOOS == "windows" {
-			key = strings.ToLower(key)
-		}
-		if previous, ok := written[key]; ok {
-			if !bytes.Equal(previous, data) {
-				return fmt.Errorf("dependencies with different contents share output name %q", name)
-			}
-			continue
-		}
-		written[key] = data
-		target := filepath.Join(libDir, name)
-		if SamePath(dependency, target) {
-			continue
-		}
-		if err := os.WriteFile(target, data, 0o644); err != nil {
-			return fmt.Errorf("write dependency %s: %w", target, err)
-		}
-	}
-	Ok("Exported %d dependencies to %s", len(written), libDir)
 	return nil
 }

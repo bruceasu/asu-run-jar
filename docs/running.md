@@ -19,14 +19,16 @@ Use `ajava run` when passing ajava options. The shorter form runs a file with
 default JDK selection and passes following arguments to the application.
 
 ```sh
-ajava run --jdk 17 tools/report.java --format csv
-ajava run --dry-run tools/report.java
-ajava tools/report.java --format csv
+ajava run --jdk 17 tools/Report.java --format csv
+ajava run --dry-run tools/Report.java
+ajava tools/Report.java --format csv
 ajava run app.jar --input data.csv
 ajava run console.jsh
 ```
 
-`--dry-run` prints the resolved Java command without executing it. For `.java`
+`--dry-run` prints the resolved Java command without launching the application
+or staging files in its directory. It can still invoke the JDK and Maven during
+preparation. For `.java`
 files, JDK selection uses this precedence: `--jdk`, then `//JDK` in the entry
 file, then an installed JDK from PATH/`JAVA_HOME`, then a compatible `jre/` or
 `runtime/` image beside the source. A `//JDK <version>` can select a matching
@@ -45,12 +47,14 @@ and multi-file scripts use `javac` followed by `java`.
 //JDK 17
 //RUNTIME_OPTIONS -Xmx1g
 
-void main(String[] args) {
-    IO.println("Arguments: " + String.join(", ", args));
+class Hello {
+    public static void main(String[] args) {
+        System.out.println("Arguments: " + String.join(", ", args));
+    }
 }
 ```
 
-Run it with `ajava run hello.java first second`. For a specific installation,
+Run it with `ajava run Hello.java first second`. For a specific installation,
 use either `--jdk <path>` or `//JDK <path>`.
 
 ## Directives
@@ -99,22 +103,24 @@ directory. Empty search-path entries are ignored. Maven coordinates and
 
 ```text
 tools/
-├── report.java
+├── Report.java
 └── common/
     ├── DbHelper.java
     └── vendor/
         └── jdbc-driver.jar
 ```
 
-`report.java`:
+`Report.java`:
 
 ```java
 //JDK 17
 //DEPS org.apache.commons:commons-csv:1.12.0
 //SOURCES common/DbHelper.java
 
-void main() throws Exception {
-    DbHelper.exportReport();
+class Report {
+    public static void main(String[] args) throws Exception {
+        DbHelper.exportReport();
+    }
 }
 ```
 
@@ -133,7 +139,7 @@ public class DbHelper {
 Run from any working directory by passing the script path:
 
 ```sh
-ajava run /path/to/tools/report.java
+ajava run /path/to/tools/Report.java
 ```
 
 ## Generate a starter tool
@@ -183,7 +189,8 @@ platform.
 ### Resources
 
 `//FILES` copies resources into the script directory when the script runs.
-Existing target files are preserved. To map a resource to a different
+Identical files are reused. If the destination contains different data,
+the run stops and leaves it unchanged. To map a resource to a different
 target name, write `target=source`:
 
 ```java
@@ -208,7 +215,7 @@ files declared with `//SOURCES` are compiled first and added to the classpath.
 
 import com.google.gson.Gson;
 
-IO.println(new Gson().toJson(java.util.Map.of("status", "ok")));
+System.out.println(new Gson().toJson(java.util.Map.of("status", "ok")));
 ```
 
 Run with `ajava run query.jsh`.
